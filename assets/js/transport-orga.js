@@ -19,22 +19,22 @@
     toolId: null,
     canManage: false,
     fleet: null,
-    day: { date: '', truckId: null, start: '07:30', end: '17:30', pause: true, pauseStart: '12:00', pauseEnd: '13:00', avoidHighways: false, avoidTolls: false },
+    day: { date: '', truckId: null, start: '08:00', end: '17:30', pause: true, pauseStart: '12:00', pauseEnd: '13:30', avoidHighways: false, avoidTolls: false },
     tasks: [],
     routeMap: null,
     routeLayer: null,
   };
 
   // ── Sauvegarde locale de la journée en cours (confort uniquement) ─────
-  // Propre à chaque compte. Les réglages (camion, horaires, pause, évitements) sont gardés ;
-  // la liste des livraisons/reprises repart à zéro à chaque ouverture de l'outil et n'est
-  // conservée que si la page est rechargée (F5) ou après un retour arrière.
+  // Propre à chaque compte. À chaque ouverture de l'outil : date du jour, 8h00 → 17h30,
+  // pause 12h00 → 13h30 et liste vide ; seul le camion choisi (et ses évitements) est retenu.
+  // Si la page est rechargée (F5) ou après un retour arrière, la journée en cours est gardée.
   const dayKey = () => 'logicop_orga_' + state.userId + '_' + state.toolId;
   function saveDay() {
     try {
-      const { date, ...prefs } = state.day;
-      localStorage.setItem(dayKey(), JSON.stringify({ day: prefs }));
-      sessionStorage.setItem(dayKey(), JSON.stringify({ date, tasks: state.tasks }));
+      const { truckId, avoidHighways, avoidTolls } = state.day;
+      localStorage.setItem(dayKey(), JSON.stringify({ day: { truckId, avoidHighways, avoidTolls } }));
+      sessionStorage.setItem(dayKey(), JSON.stringify({ day: state.day, tasks: state.tasks }));
     } catch (e) { /* stockage indisponible */ }
   }
   function isReturn() {
@@ -48,16 +48,21 @@
       // Ancienne sauvegarde commune à tous les comptes : supprimée.
       localStorage.removeItem('logicop_orga_' + state.toolId);
       const prefs = JSON.parse(localStorage.getItem(dayKey()) || 'null');
-      if (prefs && prefs.day) Object.assign(state.day, prefs.day);
+      if (prefs && prefs.day) {
+        const d = prefs.day;
+        if (d.truckId) state.day.truckId = d.truckId;
+        state.day.avoidHighways = !!d.avoidHighways;
+        state.day.avoidTolls = !!d.avoidTolls;
+      }
       const raw = isReturn() ? JSON.parse(sessionStorage.getItem(dayKey()) || 'null') : null;
       if (!raw) { sessionStorage.removeItem(dayKey()); return; }
-      if (raw.date) state.day.date = raw.date;
+      if (raw.day) Object.assign(state.day, raw.day);
       if (Array.isArray(raw.tasks)) state.tasks = raw.tasks.map((t) => ({ id: t.id || T.uid(), op: t.op === 'pickup' ? 'pickup' : 'deliver', machine: t.machine || '', client: t.client || '', addr: t.addr || null, before: t.before || '', typeId: t.typeId || '' }));
     } catch (e) { /* stockage indisponible */ }
   }
 
   // ── Formats ───────────────────────────────────────────────────────────
-  const toMin = (hhmm) => { const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || ''); return m ? (+m[1]) * 60 + (+m[2]) : 450; };
+  const toMin = (hhmm) => { const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm || ''); return m ? (+m[1]) * 60 + (+m[2]) : 480; };
   function clock(startMin, sec) {
     const m = Math.round(startMin + sec / 60);
     return String(Math.floor(m / 60) % 24).padStart(2, '0') + 'h' + String(m % 60).padStart(2, '0');
