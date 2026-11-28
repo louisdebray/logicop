@@ -72,11 +72,31 @@
   }
 
   // Champ adresse avec suggestions. onPick(null) quand le texte est modifié sans choisir.
+  // La liste est posée par-dessus la page (position fixe, rattachée à <body>) : elle n'est jamais
+  // coupée par le cadre d'une section, même sur la dernière ligne, et défile si elle est longue.
   function attachAddress(wrap, input, initial, onPick, getNear) {
     input.value = initial ? initial.label : '';
     wrap.classList.toggle('ok', !!initial);
     let timer = null, list = null;
-    const close = () => { if (list) { list.remove(); list = null; } };
+    const place = () => {
+      if (!list) return;
+      const r = input.getBoundingClientRect();
+      const below = window.innerHeight - r.bottom - 8, above = r.top - 8;
+      const up = below < 160 && above > below;
+      const maxH = Math.max(120, Math.min(280, up ? above : below));
+      Object.assign(list.style, {
+        position: 'fixed', left: r.left + 'px', width: r.width + 'px', right: 'auto', zIndex: 3000,
+        maxHeight: maxH + 'px', overflowY: 'auto',
+        top: up ? 'auto' : r.bottom + 'px', bottom: up ? (window.innerHeight - r.top) + 'px' : 'auto',
+      });
+    };
+    const onMove = (e) => { if (list && !(e.target && list.contains && list.contains(e.target))) place(); };
+    const close = () => {
+      if (!list) return;
+      list.remove(); list = null;
+      window.removeEventListener('scroll', onMove, true);
+      window.removeEventListener('resize', onMove);
+    };
     const pick = (r) => { input.value = r.label; wrap.classList.add('ok'); close(); onPick(r); };
     input.addEventListener('input', () => {
       wrap.classList.remove('ok');
@@ -99,14 +119,20 @@
           b.addEventListener('click', () => pick(r));
           list.appendChild(b);
         });
-        wrap.appendChild(list);
+        document.body.appendChild(list);
+        place();
+        window.addEventListener('scroll', onMove, true);
+        window.addEventListener('resize', onMove);
       }, 300);
     });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && list && list.firstChild) { e.preventDefault(); list.firstChild.click(); }
       if (e.key === 'Escape') close();
     });
-    wrap.addEventListener('focusout', (e) => { if (!wrap.contains(e.relatedTarget)) setTimeout(close, 120); });
+    input.addEventListener('blur', (e) => {
+      if (list && list.contains(e.relatedTarget)) return;
+      setTimeout(() => { if (list && !list.contains(document.activeElement)) close(); }, 150);
+    });
   }
 
   window.LogicopTransport = { normalizeFleet, fleetToSave, defaultDepot, geocode, attachAddress, uid };
