@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Organiser un transport — Logicop</title>
+<link rel="icon" type="image/png" href="../assets/img/favicon.png">
+<link rel="stylesheet" href="../assets/css/style.css?v=2">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  input[type="time"] { font: inherit; padding: 9px 10px; border: 1px solid var(--line-strong); background: var(--input-bg); border-radius: var(--radius-sm); }
+  .field.small { width: 150px; }
+  .opts { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+  .opts label { display: inline-flex; gap: 8px; align-items: center; font-weight: 600; cursor: pointer; }
+
+  /* Adresse avec suggestions */
+  .addr-wrap { position: relative; min-width: 240px; }
+  .addr-wrap input { width: 100%; }
+  .addr-wrap.ok input { border-color: var(--ok); }
+  .addr-list { position: absolute; z-index: 1200; top: 100%; left: 0; right: 0; background: #fff; border: 2px solid var(--bm-ink);
+    box-shadow: 4px 4px 0 var(--bm-red); max-height: 240px; overflow: auto; }
+  .addr-list button { display: block; width: 100%; text-align: left; background: #fff; color: var(--text); border: 0; border-bottom: 1px solid var(--panel-border);
+    padding: 8px 10px; font: 0.86rem/1.3 var(--font-body); text-transform: none; letter-spacing: 0; box-shadow: none; }
+  .addr-list button:hover, .addr-list button:focus-visible { background: var(--accent-soft); color: var(--text); }
+
+  #tasksTable td { vertical-align: top; }
+  #tasksTable select { min-width: 130px; }
+  .op-deliver { color: var(--bm-red); font-weight: 800; }
+  .op-pickup { color: var(--ok); font-weight: 800; }
+
+  /* Paramètres */
+  details.params > summary { cursor: pointer; font: 800 0.95rem/1 var(--font-display); text-transform: uppercase; letter-spacing: .08em; list-style: none; }
+  details.params > summary::before { content: '+ '; color: var(--bm-red); }
+  details.params[open] > summary::before { content: '– '; }
+  .truck-card { border: 2px solid var(--panel-border); padding: 12px 14px; margin-top: 12px; background: var(--paper); }
+  .truck-card table { margin-top: 8px; background: #fff; }
+  .caps-hint { font-size: 0.8rem; color: var(--text-dim); }
+  .type-chip { display: inline-flex; align-items: center; gap: 6px; margin: 0 8px 8px 0; padding: 4px 4px 4px 10px; border: 1px solid var(--line-strong); background: #fff; font-size: 0.86rem; }
+  .type-chip button { padding: 2px 8px; font-size: 0.8rem; }
+
+  /* Résultat */
+  .summary { display: flex; gap: 28px; flex-wrap: wrap; margin-bottom: 16px; }
+  .summary div small { display: block; font-size: 0.78rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: .08em; }
+  .summary div b { font: 800 1.5rem/1.2 var(--font-display); color: var(--bm-red); }
+  .timeline { list-style: none; margin: 0; padding: 0; border-left: 3px solid var(--bm-ink); }
+  .timeline > li { position: relative; padding: 4px 0 16px 22px; }
+  .timeline > li::before { content: ''; position: absolute; left: -8px; top: 8px; width: 13px; height: 13px; background: #fff; border: 3px solid var(--bm-ink); }
+  .timeline > li.depot::before { background: var(--bm-ink); }
+  .timeline > li.deliver::before { background: var(--bm-red); border-color: var(--bm-red); }
+  .timeline > li.pickup::before { background: var(--ok); border-color: var(--ok); }
+  .timeline .t { font: 800 1rem/1.2 var(--font-display); }
+  .timeline .where { font-weight: 700; }
+  .timeline .drive { font-size: 0.8rem; color: var(--text-dim); margin: 0 0 4px; }
+  .timeline ol { margin: 4px 0 0 18px; padding: 0; list-style: decimal; }
+  .timeline ol li { padding: 1px 0; }
+  .timeline .what { margin-top: 2px; }
+  #routeMap { height: 460px; width: 100%; border: 2px solid var(--bm-ink); margin-top: 18px; }
+  #routeMap .leaflet-interactive:focus, #routeMap .leaflet-marker-icon:focus { outline: none; }
+  .stop-num { display: grid; place-items: center; width: 26px; height: 26px; background: var(--bm-red); color: #fff; border: 2px solid #fff;
+    font: 800 0.8rem/1 var(--font-display); box-shadow: 0 1px 3px rgba(0,0,0,.45); }
+  .stop-num.depot { background: var(--bm-ink); }
+  .stop-num.pickup { background: var(--ok); }
+
+  @media print {
+    .topbar, .crumb, .no-print, .site-footer, #paramsStep, #dayStep, #tasksStep { display: none !important; }
+    .step { box-shadow: none; border: 0; }
+    #routeMap { height: 380px; page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Aller au contenu</a>
+
+<header class="topbar">
+  <a class="brand" href="../index.html" aria-label="Logicop, accueil"><img class="brand-mark" src="../assets/img/bm-cube.png" alt=""><span class="brand-text"><span class="brand-name">Logicop</span><span class="by-line">Beauce Matériel</span></span></a>
+  <nav>
+    <span id="navAccount"></span>
+  </nav>
+</header>
+
+<main id="main">
+  <p class="crumb"><a id="backLink" href="../pages/dashboard.html">Tarifs transport</a></p>
+  <div class="hero">
+    <div class="title-row"><span class="tool-glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M2 6h12v10H2z"/><path d="M14 9h4l3 3.5V16h-7"/><circle cx="6" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/></svg></span><h1>Organiser un transport</h1></div>
+    <p style="margin:8px 0 0;">Indiquez les machines à livrer et à récupérer : Logicop calcule l'ordre de chargement et la tournée la plus courte pour la journée.</p>
+  </div>
+
+  <div class="step" id="notFoundStep" hidden>
+    <p class="hint">Cet outil est introuvable ou ne vous a pas été attribué. Retournez à
+       <a href="../pages/dashboard.html">vos outils</a>.</p>
+  </div>
+
+  <div id="mainSteps" hidden>
+    <!-- 1. Journée -->
+    <div class="step" id="dayStep">
+      <h2><span class="num">1</span> La journée</h2>
+      <div class="row">
+        <div class="field grow">
+          <label for="truckSelect">Camion</label>
+          <select id="truckSelect"></select>
+        </div>
+        <div class="field small">
+          <label for="startTime">Départ du dépôt</label>
+          <input type="time" id="startTime" value="07:30">
+        </div>
+        <div class="field small">
+          <label for="endTime">Fin de journée</label>
+          <input type="time" id="endTime" value="17:30">
+        </div>
+      </div>
+      <div class="opts">
+        <label><input type="checkbox" id="avoidHighways"> Sans autoroute</label>
+        <label><input type="checkbox" id="avoidTolls"> Sans péage</label>
+      </div>
+      <p class="hint" id="truckCapsHint" style="margin-top:10px;"></p>
+    </div>
+
+    <!-- 2. Machines -->
+    <div class="step" id="tasksStep">
+      <h2><span class="num">2</span> Machines à livrer / récupérer</h2>
+      <table id="tasksTable">
+        <thead><tr><th style="width:140px;">Opération</th><th>Machine</th><th style="width:170px;">Type</th><th>Adresse</th><th style="width:60px;"></th></tr></thead>
+        <tbody id="tasksBody"></tbody>
+      </table>
+      <div class="row" style="margin-top:12px;">
+        <button class="secondary" id="btnAddDeliver" type="button">+ Livraison</button>
+        <button class="secondary" id="btnAddPickup" type="button">+ Reprise</button>
+        <span style="flex:1"></span>
+        <button id="btnPlan" type="button">Organiser la journée</button>
+      </div>
+      <div class="status" id="planStatus"></div>
+    </div>
+
+    <!-- 3. Résultat -->
+    <div class="step" id="resultStep" hidden>
+      <h2><span class="num">3</span> Planning du chauffeur</h2>
+      <div class="summary" id="resultSummary"></div>
+      <div class="status" id="resultWarn"></div>
+      <ul class="timeline" id="timeline"></ul>
+      <div id="routeMap" role="region" aria-label="Carte de la tournée"></div>
+      <div class="row no-print" style="margin-top:12px;">
+        <button class="secondary" id="btnPrint" type="button">Imprimer le planning</button>
+      </div>
+    </div>
+
+    <!-- 4. Paramètres -->
+    <div class="step" id="paramsStep">
+      <details class="params" id="paramsDetails">
+        <summary>Paramètres : dépôt, camions et types de machines</summary>
+        <p class="hint" id="paramsReadonly" hidden style="margin-top:12px;">Seuls les gestionnaires et l'administrateur peuvent modifier ces paramètres.</p>
+
+        <div class="section-title">Dépôt</div>
+        <div class="row">
+          <div class="field grow">
+            <label for="depotInput">Adresse du dépôt (point de départ et de retour)</label>
+            <div class="addr-wrap" id="depotWrap"><input type="text" id="depotInput" autocomplete="off"></div>
+          </div>
+        </div>
+
+        <div class="section-title">Durées (minutes)</div>
+        <div class="row">
+          <div class="field small"><label for="durLoad">Charger 1 machine au dépôt</label><input type="number" id="durLoad" min="0" step="1"></div>
+          <div class="field small"><label for="durUnloadDepot">Décharger 1 reprise au dépôt</label><input type="number" id="durUnloadDepot" min="0" step="1"></div>
+          <div class="field small"><label for="durDeliver">Livraison chez le client</label><input type="number" id="durDeliver" min="0" step="1"></div>
+          <div class="field small"><label for="durPickup">Reprise chez le client</label><input type="number" id="durPickup" min="0" step="1"></div>
+        </div>
+
+        <div class="section-title">Types de machines</div>
+        <div id="typesList"></div>
+        <div class="row">
+          <div class="field grow"><label for="newTypeInput">Nouveau type</label><input type="text" id="newTypeInput" placeholder="ex : Chariot télescopique"></div>
+          <div class="field"><button class="secondary" id="btnAddType" type="button">Ajouter</button></div>
+        </div>
+
+        <div class="section-title">Camions</div>
+        <p class="caps-hint">Pour chaque camion, indiquez combien de machines de chaque type il peut porter <b>quand il ne porte que ce type</b>.
+          Exemple : 2 chariots ≤ 3,5 t <i>ou</i> 1 chariot 4 à 5 t. Le logiciel en déduit les mélanges possibles
+          (1 chariot ≤ 3,5 t occupe la moitié du plateau). Laissez 0 si le camion ne peut pas prendre ce type.</p>
+        <div id="trucksList"></div>
+        <div class="row" style="margin-top:12px;">
+          <button class="secondary" id="btnAddTruck" type="button">+ Ajouter un camion</button>
+          <span style="flex:1"></span>
+          <button id="btnSaveParams" type="button">Enregistrer les paramètres</button>
+        </div>
+        <div class="status" id="paramsStatus"></div>
+      </details>
+    </div>
+  </div>
+
+  <footer class="site-footer"><span>Logicop</span><span>Beauce Matériel</span></footer>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script src="../assets/js/supabase-config.js?v=2"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="../assets/js/transport-zones.js?v=2"></script>
+<script src="../assets/js/transport-orga.js?v=1"></script>
+</body>
+</html>

@@ -37,6 +37,7 @@
   <div class="hero">
     <div class="title-row"><span class="tool-glyph" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M2 6h12v10H2z"/><path d="M14 9h4l3 3.5V16h-7"/><circle cx="6" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/></svg></span><h1 id="toolTitle">Prix de transport</h1></div>
     <p id="toolDesc" style="margin:8px 0 0;"></p>
+    <p style="margin:14px 0 0;"><a class="btn secondary" id="btnOrga" href="transport-orga.html" style="text-decoration:none;">Organiser un transport</a></p>
   </div>
 
   <div class="step" id="notFoundStep" hidden>
@@ -105,5 +106,12 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="../assets/js/transport-zones.js?v=2"></script>
 <script src="../assets/js/transport.js?v=6"></script>
+<script>
+  // Bouton « Organiser un transport » : ouvre l'outil d'organisation pour ce même outil.
+  (function () {
+    var id = new URLSearchParams(location.search).get('tool');
+    if (id) document.getElementById('btnOrga').href = 'transport-orga.html?tool=' + encodeURIComponent(id);
+  })();
+</script>
 </body>
 </html>
