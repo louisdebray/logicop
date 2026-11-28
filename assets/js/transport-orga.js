@@ -26,15 +26,33 @@
   };
 
   // ── Sauvegarde locale de la journée en cours (confort uniquement) ─────
-  const dayKey = () => 'logicop_orga_' + state.toolId;
+  // Propre à chaque compte. Les réglages (camion, horaires, pause, évitements) sont gardés ;
+  // la liste des livraisons/reprises repart à zéro à chaque ouverture de l'outil et n'est
+  // conservée que si la page est rechargée (F5) ou après un retour arrière.
+  const dayKey = () => 'logicop_orga_' + state.userId + '_' + state.toolId;
   function saveDay() {
-    try { localStorage.setItem(dayKey(), JSON.stringify({ day: state.day, tasks: state.tasks })); } catch (e) { /* stockage indisponible */ }
+    try {
+      const { date, ...prefs } = state.day;
+      localStorage.setItem(dayKey(), JSON.stringify({ day: prefs }));
+      sessionStorage.setItem(dayKey(), JSON.stringify({ date, tasks: state.tasks }));
+    } catch (e) { /* stockage indisponible */ }
+  }
+  function isReturn() {
+    try {
+      const nav = performance.getEntriesByType('navigation')[0];
+      return !!nav && (nav.type === 'reload' || nav.type === 'back_forward');
+    } catch (e) { return false; }
   }
   function loadDay() {
     try {
-      const raw = JSON.parse(localStorage.getItem(dayKey()) || 'null');
-      if (raw && raw.day) Object.assign(state.day, raw.day);
-      if (raw && Array.isArray(raw.tasks)) state.tasks = raw.tasks.map((t) => ({ id: t.id || T.uid(), op: t.op === 'pickup' ? 'pickup' : 'deliver', machine: t.machine || '', client: t.client || '', addr: t.addr || null, before: t.before || '', typeId: t.typeId || '' }));
+      // Ancienne sauvegarde commune à tous les comptes : supprimée.
+      localStorage.removeItem('logicop_orga_' + state.toolId);
+      const prefs = JSON.parse(localStorage.getItem(dayKey()) || 'null');
+      if (prefs && prefs.day) Object.assign(state.day, prefs.day);
+      const raw = isReturn() ? JSON.parse(sessionStorage.getItem(dayKey()) || 'null') : null;
+      if (!raw) { sessionStorage.removeItem(dayKey()); return; }
+      if (raw.date) state.day.date = raw.date;
+      if (Array.isArray(raw.tasks)) state.tasks = raw.tasks.map((t) => ({ id: t.id || T.uid(), op: t.op === 'pickup' ? 'pickup' : 'deliver', machine: t.machine || '', client: t.client || '', addr: t.addr || null, before: t.before || '', typeId: t.typeId || '' }));
     } catch (e) { /* stockage indisponible */ }
   }
 
@@ -554,12 +572,24 @@
       const bw = Math.min(m.frac, Math.max(0, 1 - used)) * W;
       used += m.frac;
       if (bw <= 0) return;
-      const x = right - bw + 4, w = bw - 8;
+      const narrow = bw < 52;
+      const gap = narrow ? 1.5 : 4;
+      const x = right - bw + gap, w = bw - 2 * gap;
       right -= bw;
       const fill = m.kind === 'pick' ? 'var(--ok)' : 'var(--bm-red)';
       const fit = (s, px) => { const maxC = Math.max(3, Math.floor((w - 10) / px)); return s.length > maxC ? s.slice(0, maxC - 1) + '…' : s; };
-      parts.push(`<rect x="${x}" y="22" width="${w}" height="68" style="fill:${fill}"/>`);
-      if (w >= 100) {
+      parts.push(`<rect x="${x}" y="22" width="${w}" height="68" style="fill:${fill}"><title>${esc(m.name)}</title></rect>`);
+      if (narrow) {
+        // Très petite machine (ex. 1/10) : texte écrit à la verticale pour rester lisible.
+        // Le rang de chargement reste à l'horizontale en haut ; le nom utilise le reste de la hauteur.
+        if (m.rank) parts.push(`<text x="${x + w / 2}" y="34" text-anchor="middle" style="fill:#fff;font:800 10px var(--font-body)">${m.rank}${m.rank === 1 ? 'er' : 'e'}</text>`);
+        const top = m.rank ? 40 : 24, bottom = 88;
+        const maxC = Math.floor((bottom - top) / 6.6);
+        let label = m.name;
+        if (label.length > maxC) label = label.slice(0, maxC - 1) + '…';
+        const tx = x + w / 2, ty = (top + bottom) / 2;
+        parts.push(`<text x="${tx}" y="${ty}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${tx} ${ty})" style="fill:#fff;font:700 11px var(--font-body)">${esc(label)}</text>`);
+      } else if (w >= 100) {
         if (m.rank) parts.push(`<text x="${x + 6}" y="38" style="fill:#fff;font:800 13px var(--font-body)">${fit(m.rank + (m.rank === 1 ? 'er' : 'e') + ' chargé', 7.5)}</text>`);
         parts.push(`<text x="${x + 6}" y="${m.rank ? 60 : 52}" style="fill:#fff;font:700 16px var(--font-body)">${esc(fit(m.name, 9))}</text>`);
         parts.push(`<text x="${x + 6}" y="${m.rank ? 80 : 74}" style="fill:#fff;font:600 13px var(--font-body)">${esc(fit(m.sub, 7.5))}</text>`);
@@ -784,6 +814,7 @@
   (async function init() {
     const session = await requireSession('../pages/login.html');
     if (!session) return;
+    state.userId = (session.user && session.user.id) || 'anon';
     renderNavAccount('navAccount', '../pages/');
     const profile = await loadCurrentProfile();
     state.canManage = !!(profile && profile.is_gestionnaire);
