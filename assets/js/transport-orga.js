@@ -12,6 +12,7 @@
   const BM = 'Beauce Matériel';
   const DEPOT_PASS_PENALTY = 2000;   // un passage à BM en cours de journée « coûte » 2 km : à distance égale, on l'évite
   const REVISIT_PENALTY = 1e7;       // repasser chez un client déjà vu : seulement si on ne peut pas faire autrement
+  const LATE_PENALTY = 1e6;          // par seconde de retard sur un horaire impératif : à éviter avant tout
 
   const state = {
     tool: null,
@@ -33,7 +34,7 @@
     try {
       const raw = JSON.parse(localStorage.getItem(dayKey()) || 'null');
       if (raw && raw.day) Object.assign(state.day, raw.day);
-      if (raw && Array.isArray(raw.tasks)) state.tasks = raw.tasks.map((t) => ({ id: t.id || T.uid(), op: t.op === 'pickup' ? 'pickup' : 'deliver', machine: t.machine || '', client: t.client || '', addr: t.addr || null }));
+      if (raw && Array.isArray(raw.tasks)) state.tasks = raw.tasks.map((t) => ({ id: t.id || T.uid(), op: t.op === 'pickup' ? 'pickup' : 'deliver', machine: t.machine || '', client: t.client || '', addr: t.addr || null, before: t.before || '' }));
     } catch (e) { /* stockage indisponible */ }
   }
 
@@ -54,6 +55,14 @@
   function currentTruck() {
     return state.fleet.trucks.find((t) => t.id === state.day.truckId) || state.fleet.trucks[0];
   }
+  // Capacité du jour : celle du camion, sauf si elle est forcée (ex. : petites machines).
+  const dayCap = () => Math.max(1, Math.floor(Number(state.day.cap) || currentTruck().max));
+  function renderCap() {
+    const tm = currentTruck().max, forced = state.day.cap && Number(state.day.cap) !== tm;
+    el('capDay').value = dayCap();
+    el('capDay').classList.toggle('forced', !!forced);
+    el('capLabel').innerHTML = forced ? `Machines max. <span class="cap-forced">forcé · camion : ${tm}</span>` : 'Machines max.';
+  }
 
   // ── 1. Journée ────────────────────────────────────────────────────────
   function renderDay() {
@@ -73,6 +82,7 @@
     el('pauseStart').value = state.day.pauseStart;
     el('pauseEnd').value = state.day.pauseEnd;
     syncPause();
+    renderCap();
     el('avoidHighways').checked = !!state.day.avoidHighways;
     el('avoidTolls').checked = !!state.day.avoidTolls;
 
@@ -91,6 +101,14 @@
     state.day.avoidTolls = t.avoidTolls;
     el('avoidHighways').checked = t.avoidHighways;
     el('avoidTolls').checked = t.avoidTolls;
+    state.day.cap = null;                 // nouveau camion : on repart de sa capacité
+    renderCap();
+    saveDay();
+  });
+  el('capDay').addEventListener('change', (e) => {
+    const v = Math.max(1, Math.floor(Number(e.target.value) || 1));
+    state.day.cap = v === currentTruck().max ? null : v;
+    renderCap();
     saveDay();
   });
   el('dayDate').addEventListener('change', (e) => { state.day.date = e.target.value; saveDay(); });
@@ -118,7 +136,7 @@
     body.innerHTML = '';
     refreshClientList();
     if (!state.tasks.length) {
-      body.innerHTML = '<tr><td colspan="5" class="hint" style="padding:16px;">Ajoutez une livraison ou une reprise.</td></tr>';
+      body.innerHTML = '<tr><td colspan="6" class="hint" style="padding:16px;">Ajoutez une livraison ou une reprise.</td></tr>';
       return;
     }
     state.tasks.forEach((task, i) => {
@@ -130,6 +148,7 @@
         <td><input type="text" class="machine" placeholder="ex : FG25 n° 1234" aria-label="Machine" value="${esc(task.machine || '')}"></td>
         <td><input type="text" class="client" list="clientsList" placeholder="ex : Legendre" aria-label="Client" value="${esc(task.client || '')}"></td>
         <td><div class="addr-wrap"><input type="text" class="addr" placeholder="Adresse du client" aria-label="Adresse" autocomplete="off"></div></td>
+        <td><div class="before-cell"><span>avant</span><input type="time" class="before" aria-label="Horaire impératif : arrivée avant" value="${esc(task.before || '')}"></div></td>
         <td><button type="button" class="secondary del" title="Supprimer la ligne" aria-label="Supprimer la ligne">✕</button></td>`;
       const opSel = tr.querySelector('.op');
       opSel.addEventListener('change', () => {
@@ -138,6 +157,7 @@
         saveDay();
       });
       tr.querySelector('.machine').addEventListener('input', (e) => { task.machine = e.target.value; saveDay(); });
+      tr.querySelector('.before').addEventListener('change', (e) => { task.before = e.target.value; saveDay(); });
       const wrap = tr.querySelector('.addr-wrap'), addrInput = tr.querySelector('.addr');
       const clientInput = tr.querySelector('.client');
       const warnEl = document.createElement('div');
@@ -165,7 +185,7 @@
     });
   }
   function addTask(op) {
-    state.tasks.push({ id: T.uid(), op, machine: '', client: '', addr: null });
+    state.tasks.push({ id: T.uid(), op, machine: '', client: '', addr: null, before: '' });
     saveDay();
     renderTasks();
     const inputs = el('tasksBody').querySelectorAll('.machine');
@@ -226,22 +246,26 @@
   }
 
   // ── Optimisation de la journée (un camion) ────────────────────────────
-  // Les machines sont regroupées en arrêts (même adresse = un seul arrêt, même client = même adresse).
+  // Les machines sont regroupées en arrêts (même client à la même adresse = un seul arrêt).
   // Règles :
-  //  - à Beauce Matériel, on charge autant de livraisons que le camion peut en porter (une livraison
-  //    ajoutée à un tour coûte toujours moins de km qu'un tour de plus) ;
+  //  - à Beauce Matériel, on charge autant de livraisons que le camion peut en porter (moins seulement
+  //    s'il y a des horaires impératifs, au cas où charger plus ferait arriver trop tard) ;
   //  - on livre toutes les machines chargées avant de faire des reprises (rien ne bloque le déchargement) :
   //    à un arrêt qui a livraison + reprise, la reprise se fait si plus rien d'autre n'est à livrer ;
   //  - on ne revient à Beauce Matériel que lorsque c'est nécessaire (camion vide ou plein de reprises) ;
-  //  - un client = un seul passage (sauf s'il a plus de machines que le camion n'en porte).
+  //  - un client = un seul passage (sauf s'il a plus de machines que le camion n'en porte) ;
+  //  - les horaires impératifs (« avant 10h ») sont respectés en priorité absolue.
+  // Les heures sont suivies pendant la recherche (trajets, durées sur place, chargements, pause midi),
+  // avec les mêmes règles que l'affichage du planning.
   // Objectif : le moins de kilomètres possible, et à égalité le moins de passages à Beauce Matériel.
   // K > 1 : renvoie aussi les K meilleures tournées (différentes), pour les comparer ensuite sur le vrai trajet.
-  function solve({ n, S, C, isDel, stopOf, cap, K = 1 }) {
+  function solve({ n, S, C, T: Dur, isDel, stopOf, cap, K = 1, svc, pause, dl }) {
     const deadline = performance.now() + 2500;
     const STOP = {};
-    let best = Infinity, complete = true, nodes = 0;
-    const top = [];                                    // [{ cost, path, sig }] triées, au plus K
+    let complete = true, nodes = 0;
+    const top = [];                                    // [{ cost, path, sig, late }] triées, au plus K
     const limit = () => (top.length < K ? Infinity : top[top.length - 1].cost);
+    const hasDl = dl.some((x) => isFinite(x));
 
     const tasksAt = new Array(S).fill(0);
     for (let k = 0; k < n; k++) tasksAt[stopOf[k]] |= 1 << k;
@@ -254,9 +278,16 @@
     const bitsOf = (mask) => { const r = []; for (let k = 0; k < n; k++) if (mask & (1 << k)) r.push(k); return r; };
     const stopsOf = (mask) => { const r = []; for (let s = 0; s < S; s++) if (mask & tasksAt[s]) r.push(s); return r; };
     const bound = (mask) => { let b = 0; for (let s = 0; s < S; s++) if (mask & tasksAt[s]) b += minIn[s]; return b; };
+    // Pause midi avant de repartir (même règle que le planning). Renvoie [heure, pause faite].
+    const withPause = (t, paused, nextDur) => {
+      if (paused || !pause) return [t, paused];
+      if (t >= pause.start || (t >= pause.start - 1800 && t + nextDur > pause.start + pause.len)) return [t + pause.len, true];
+      return [t, false];
+    };
     const path = [];
 
-    function atDepot(cost, Dm, Pm, Q, first, V) {
+    function atDepot(cost, t, paused, Dm, Pm, Q, first, V) {
+      t += Q.length * svc.unload;
       if (!Dm && !Pm) {
         if (cost < limit()) {
           const full = path.concat([{ depot: true, unload: Q, load: [], end: true }]);
@@ -266,26 +297,29 @@
           top.push({ cost, path: full, sig });
           top.sort((x, y) => x.cost - y.cost);
           if (top.length > K) top.pop();
-          best = top[0].cost;
         }
         return;
       }
       if (!first) cost += DEPOT_PASS_PENALTY;
       const dels = bitsOf(Dm);
-      const size = Math.min(cap, dels.length);
-      const subsets = [];
-      (function rec(i, cur) {
-        if (cur.length === size) { subsets.push(cur.slice()); return; }
-        if (dels.length - i < size - cur.length) return;
-        cur.push(dels[i]); rec(i + 1, cur); cur.pop();
-        rec(i + 1, cur);
-      })(0, []);
-      for (const sub of subsets) {
-        let Bm = 0;
-        sub.forEach((k) => { Bm |= 1 << k; });
-        path.push({ depot: true, unload: Q, load: sub, first });
-        roam(cost, 0, Dm & ~Bm, Pm, Bm, [], V);
-        path.pop();
+      const maxSize = Math.min(cap, dels.length);
+      const minSize = hasDl ? Math.min(1, maxSize) : maxSize;
+      for (let size = maxSize; size >= minSize; size--) {
+        const subsets = [];
+        (function rec(i, cur) {
+          if (cur.length === size) { subsets.push(cur.slice()); return; }
+          if (dels.length - i < size - cur.length) return;
+          cur.push(dels[i]); rec(i + 1, cur); cur.pop();
+          rec(i + 1, cur);
+        })(0, []);
+        for (const sub of subsets) {
+          if (!sub.length && !Pm) continue;
+          let Bm = 0;
+          sub.forEach((k) => { Bm |= 1 << k; });
+          path.push({ depot: true, unload: Q, load: sub, first });
+          roam(cost, t + sub.length * svc.load, paused, 0, Dm & ~Bm, Pm, Bm, [], V);
+          path.pop();
+        }
       }
     }
 
@@ -295,36 +329,44 @@
       return room > 0 ? bitsOf(Pm & tasksAt[s]).slice(0, room) : [];
     }
 
-    function visit(cost, pos, s, Dm, Pm, Bm, Q, V) {
+    function visit(cost, t, paused, pos, s, Dm, Pm, Bm, Q, V) {
       const del = Bm & tasksAt[s];
       const Bm2 = Bm & ~del;
       const picked = Bm2 ? [] : pickAt(s, Pm, Q);
       let Pm2 = Pm;
       picked.forEach((k) => { Pm2 &= ~(1 << k); });
-      path.push({ stop: s, delivered: bitsOf(del), picked });
-      const extra = (V & (1 << s)) ? REVISIT_PENALTY : 0;
-      roam(cost + C[pos][s + 1] + extra, s + 1, Dm, Pm2, Bm2, Q.concat(picked), V | (1 << s));
+      const [t1, p1] = withPause(t, paused, Dur[pos][s + 1]);
+      const arrive = t1 + Dur[pos][s + 1];
+      const late = Math.max(0, arrive - dl[s]);
+      const delivered = bitsOf(del);
+      const t2 = arrive + delivered.length * svc.deliver + picked.length * svc.pickup;
+      path.push({ stop: s, delivered, picked });
+      const extra = ((V & (1 << s)) ? REVISIT_PENALTY : 0) + late * LATE_PENALTY;
+      roam(cost + C[pos][s + 1] + extra, t2, p1, s + 1, Dm, Pm2, Bm2, Q.concat(picked), V | (1 << s));
       path.pop();
     }
 
-    function roam(cost, pos, Dm, Pm, Bm, Q, V) {
+    function roam(cost, t, paused, pos, Dm, Pm, Bm, Q, V) {
       if ((++nodes & 1023) === 0 && performance.now() > deadline) { complete = false; throw STOP; }
       if (cost + bound(Dm | Pm | Bm) >= limit()) return;
       if (Bm) {
-        stopsOf(Bm).sort((a, b) => C[pos][a + 1] - C[pos][b + 1]).forEach((s) => visit(cost, pos, s, Dm, Pm, Bm, Q, V));
+        stopsOf(Bm).sort((a, b) => C[pos][a + 1] - C[pos][b + 1]).forEach((s) => visit(cost, t, paused, pos, s, Dm, Pm, Bm, Q, V));
         return;
       }
       if (Q.length < cap) {
-        stopsOf(Pm).filter((s) => s + 1 !== pos).sort((a, b) => C[pos][a + 1] - C[pos][b + 1]).forEach((s) => visit(cost, pos, s, Dm, Pm, 0, Q, V));
+        stopsOf(Pm).filter((s) => s + 1 !== pos).sort((a, b) => C[pos][a + 1] - C[pos][b + 1]).forEach((s) => visit(cost, t, paused, pos, s, Dm, Pm, 0, Q, V));
       }
       // Retour à BM : seulement si le camion est plein de reprises, s'il reste des livraisons à charger,
       // ou si tout est fini (pas de retour « pour rien » avec de la place et des reprises en attente).
-      if (pos !== 0 && (Q.length >= cap || Dm || !Pm)) atDepot(cost + C[pos][0], Dm, Pm, Q, false, V);
+      if (pos !== 0 && (Q.length >= cap || Dm || !Pm)) {
+        const [t1, p1] = withPause(t, paused, Dur[pos][0]);
+        atDepot(cost + C[pos][0], t1 + Dur[pos][0], p1, Dm, Pm, Q, false, V);
+      }
     }
 
     let allD = 0, allP = 0;
     for (let k = 0; k < n; k++) { if (isDel[k]) allD |= 1 << k; else allP |= 1 << k; }
-    try { atDepot(0, allD, allP, [], true, 0); } catch (e) { if (e !== STOP) throw e; }
+    try { atDepot(0, 0, false, allD, allP, [], true, 0); } catch (e) { if (e !== STOP) throw e; }
     return { path: top.length ? top[0].path : null, top, complete };
   }
 
@@ -348,7 +390,8 @@
     tasks.forEach((t, i) => {
       const key = normClient(t.client) + '|' + t.addr.lat.toFixed(5) + ',' + t.addr.lng.toFixed(5);
       let s = stops.findIndex((x) => x.key === key);
-      if (s < 0) { s = stops.length; stops.push({ key, addr: t.addr, clients: [] }); }
+      if (s < 0) { s = stops.length; stops.push({ key, addr: t.addr, clients: [], before: '' }); }
+      if (t.before && (!stops[s].before || t.before < stops[s].before)) stops[s].before = t.before;
       const c = (t.client || '').trim();
       if (c && !stops[s].clients.some((x) => normClient(x) === normClient(c))) stops[s].clients.push(c);
       stopOf[i] = s;
@@ -387,7 +430,16 @@
       // Si l'option sans autoroute / sans péage n'a pas pu servir au choix de l'ordre, on garde les
       // 5 meilleures tournées et on compare leur vrai trajet (avec l'option) pour retenir la plus courte.
       const compare = avoid.length && !matrixAvoid;
-      const sol = solve({ n: tasks.length, S: stops.length, C, isDel: tasks.map((t) => t.op === 'deliver'), stopOf, cap: truck.max, K: compare ? 5 : 1 });
+      const startMin = toMin(state.day.start);
+      const d = state.fleet.durations;
+      const pLen = (toMin(state.day.pauseEnd) - toMin(state.day.pauseStart)) * 60;
+      const Tm = Dur.map((row) => row.map((v) => (v == null ? 1e7 : v)));
+      const sol = solve({
+        n: tasks.length, S: stops.length, C, T: Tm, isDel: tasks.map((t) => t.op === 'deliver'), stopOf, cap: dayCap(), K: compare ? 5 : 1,
+        svc: { deliver: d.deliver * 60, pickup: d.pickup * 60, load: d.load * 60, unload: d.unloadDepot * 60 },
+        pause: state.day.pause && pLen > 0 ? { start: (toMin(state.day.pauseStart) - startMin) * 60, len: pLen } : null,
+        dl: stops.map((s) => (s.before ? (toMin(s.before) - startMin) * 60 : Infinity)),
+      });
       if (!sol.path) throw new Error('Aucune organisation possible avec ce camion.');
 
       const buildPts = (path) => {
@@ -436,7 +488,7 @@
       }
 
       planStatus.className = 'status';
-      renderResult({ truck, tasks, stops, path: chosenPath, legOf, route, complete: sol.complete, matrixAvoid: matrixAvoid || compared > 0, avoid });
+      renderResult({ truck, cap: dayCap(), tasks, stops, path: chosenPath, legOf, route, complete: sol.complete, matrixAvoid: matrixAvoid || compared > 0, avoid });
     } catch (e) {
       console.error(e);
       setPlanStatus('err', 'Erreur : ' + (e.message || e));
@@ -487,7 +539,8 @@
     const d = state.fleet.durations;
     const startMin = toMin(state.day.start), endMin = toMin(state.day.end);
     const names = r.tasks.map(machineName);
-    const cap = r.truck.max;
+    const cap = r.cap;
+    const lateList = [];
     // Numéro de passage de chaque arrêt, et arrêt où chaque machine est livrée
     const visitNo = [], deliveredAt = {};
     let cnt = 0;
@@ -565,7 +618,15 @@
         const lines = [];
         if (a.delivered.length) lines.push(`<div class="what"><span class="op-deliver">Livrer</span> : ${list(a.delivered)}</div>`);
         if (a.picked.length) lines.push(`<div class="what"><span class="op-pickup">Récupérer</span> : ${list(a.picked)}</div>`);
-        const text = `<div class="t">${clock(startMin, arrive)} <span class="hint">→ ${clock(startMin, t)}</span></div>
+        let dlHtml = '';
+        if (stop.before) {
+          const lateMin = Math.round(startMin + arrive / 60 - toMin(stop.before));
+          if (lateMin > 0) {
+            lateList.push(`${stopName(stop)} (arrivée ${clock(startMin, arrive)} au lieu d'avant ${stop.before.replace(':', 'h')})`);
+            dlHtml = ` <span class="dl late">avant ${stop.before.replace(':', 'h')} · ${lateMin} min de retard</span>`;
+          } else dlHtml = ` <span class="dl ok">avant ${stop.before.replace(':', 'h')} ✓</span>`;
+        }
+        const text = `<div class="t">${clock(startMin, arrive)} <span class="hint">→ ${clock(startMin, t)}</span>${dlHtml}</div>
           <div class="where">${no}. ${esc(stopName(stop))}</div>${lines.join('')}
           ${stop.clients.length ? `<div class="what hint">${esc(stop.addr.label)}</div>` : ''}`;
         items.push(row(a.delivered.length ? 'deliver' : 'pickup', text, truckSvg(slotsNow(null), cap)));
@@ -587,6 +648,7 @@
     const warns = [];
     const over = startMin + t / 60 - endMin;
     if (over > 0) warns.push(`La journée dépasse l'heure de fin de ${dur(over * 60)}.`);
+    if (lateList.length) warns.push('Horaire impératif impossible à tenir : ' + lateList.join(' ; ') + '.');
     if (!r.matrixAvoid && r.avoid.length) warns.push("L'itinéraire détaillé n'a pas pu être calculé : la tournée a été choisie sans tenir compte des options sans autoroute / sans péage.");
     if (!r.route.usedAvoid && r.avoid.length) warns.push("Les options sans autoroute / sans péage n'ont pas pu être appliquées à l'itinéraire : vérifiez le trajet.");
     if (r.route.approx) warns.push('Itinéraire détaillé indisponible : horaires estimés et tracé simplifié (lignes droites) sur la carte.');

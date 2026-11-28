@@ -16,6 +16,15 @@
   .check-cell { display: flex; gap: 8px; align-items: center; font-weight: 600; cursor: pointer; min-height: 42px; }
   .day-grid.pause-off .pause-field { opacity: .45; }
   @media (max-width: 720px) { .day-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .day-grid > div:empty { display: none; } }
+  /* Capacité forcée */
+  #capDay.forced { border-color: var(--warn); color: var(--warn); font-weight: 700; }
+  .cap-forced { color: var(--warn); text-transform: none; letter-spacing: 0; font-weight: 700; }
+  /* Horaire impératif */
+  .before-cell { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text-dim); }
+  .before-cell input { width: 100%; min-width: 0; padding: 7px 6px; }
+  .dl { font: 700 0.78rem/1 var(--font-body); padding: 3px 7px; margin-left: 6px; white-space: nowrap; }
+  .dl.ok { background: rgba(36,118,74,.12); color: var(--ok); }
+  .dl.late { background: rgba(180,35,24,.12); color: var(--danger); }
   .opts { display: flex; gap: 18px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
   .opts label { display: inline-flex; gap: 8px; align-items: center; font-weight: 600; cursor: pointer; }
 
@@ -133,7 +142,7 @@
         <label class="check-cell"><input type="checkbox" id="pauseOn"> Pause midi du chauffeur</label>
         <div class="field pause-field"><label for="pauseStart">Pause de</label><input type="time" id="pauseStart" value="12:00"></div>
         <div class="field pause-field"><label for="pauseEnd">Pause jusqu'à</label><input type="time" id="pauseEnd" value="13:00"></div>
-        <div></div>
+        <div class="field"><label for="capDay" id="capLabel">Machines max.</label><input type="number" id="capDay" min="1" step="1"></div>
 
         <label class="check-cell"><input type="checkbox" id="avoidHighways"> Sans autoroute</label>
         <label class="check-cell"><input type="checkbox" id="avoidTolls"> Sans péage</label>
@@ -145,7 +154,7 @@
     <div class="step" id="tasksStep">
       <h2><span class="num">2</span> Machines à livrer / récupérer</h2>
       <table id="tasksTable">
-        <thead><tr><th style="width:130px;">Opération</th><th style="width:20%;">Machine</th><th style="width:22%;">Client</th><th>Adresse</th><th style="width:60px;"></th></tr></thead>
+        <thead><tr><th style="width:130px;">Opération</th><th style="width:17%;">Machine</th><th style="width:19%;">Client</th><th>Adresse</th><th style="width:130px;" title="Facultatif : heure avant laquelle il faut être chez le client">Horaire impératif</th><th style="width:60px;"></th></tr></thead>
         <tbody id="tasksBody"></tbody>
       </table>
       <datalist id="clientsList"></datalist>
@@ -180,6 +189,6 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="../assets/js/transport-zones.js?v=2"></script>
 <script src="../assets/js/transport-commun.js?v=3"></script>
-<script src="../assets/js/transport-orga.js?v=13"></script>
+<script src="../assets/js/transport-orga.js?v=14"></script>
 </body>
 </html>
