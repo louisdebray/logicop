@@ -11,7 +11,6 @@
   const toolDesc = el('toolDesc');
   const notFoundStep = el('notFoundStep');
   const mainSteps = el('mainSteps');
-  const mapFrame = el('mapFrame');
   const searchInput = el('searchInput');
   const resultCard = el('resultCard');
   const resultVille = el('resultVille');
@@ -85,6 +84,70 @@
     return best;
   }
 
+
+  // ── Carte interactive (Leaflet) ────────────────────────────────────
+  // Zones dessinées à partir des mêmes contours que ceux qui servent à trouver la zone.
+  const map = { leaflet: null, layers: {}, marker: null };
+  const PIN_SVG = '<svg viewBox="0 0 34 44" aria-hidden="true"><path d="M17 1C8.2 1 1 8 1 16.7 1 28.5 17 43 17 43s16-14.5 16-26.3C33 8 25.8 1 17 1z" fill="#c30d26" stroke="#2a2a2a" stroke-width="2"/><circle cx="17" cy="16.5" r="5.5" fill="#fff"/></svg>';
+
+  function fmtPrice(v) { return (v !== undefined && v !== '') ? v + ' €' : 'non configuré'; }
+  function escHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+  function initMap() {
+    const box = el('zonesMap');
+    if (!box || !window.L || !state.polygons) return;
+    const L = window.L;
+    map.leaflet = L.map(box, { scrollWheelZoom: true, zoomControl: true });
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 18,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+    }).addTo(map.leaflet);
+
+    // Les plus grandes zones d'abord, pour que les plus petites restent cliquables par-dessus.
+    const entries = Object.entries(state.polygons)
+      .map(([name, polys]) => ({ name, polys, area: Math.max(...polys.map(polyArea)) }))
+      .sort((a, b) => b.area - a.area);
+    const all = [];
+    entries.forEach((z, i) => {
+      const t = entries.length > 1 ? i / (entries.length - 1) : 1;      // 0 = la plus grande, 1 = la plus petite
+      const latlngs = z.polys.map((poly) => poly.map(([lng, lat]) => [lat, lng]));
+      latlngs.forEach((ring) => ring.forEach((p) => all.push(p)));
+      const layer = L.polygon(latlngs, {
+        color: '#2a2a2a', weight: 1, opacity: 0.5,
+        fillColor: '#c30d26', fillOpacity: 0.015 + 0.01 * t,   // zones concentriques : voiles très légers qui se cumulent
+      }).addTo(map.leaflet);
+      layer.bindTooltip(
+        `<strong>${escHtml(z.name)}</strong><br>Transport PL : ${escHtml(fmtPrice(state.prices[z.name]))}<br>Déplacement tech. : ${escHtml(fmtPrice(state.pricesTech[z.name]))}`,
+        { sticky: true, className: 'zone-tip' }
+      );
+      map.layers[z.name] = layer;
+    });
+    if (all.length) map.leaflet.fitBounds(all, { padding: [12, 12] });
+  }
+
+  function showOnMap(label, lng, lat, zone) {
+    if (!map.leaflet) return;
+    const L = window.L;
+    Object.entries(map.layers).forEach(([name, layer]) => {
+      const base = layer.options.baseFill === undefined ? (layer.options.baseFill = layer.options.fillOpacity) : layer.options.baseFill;
+      layer.setStyle(name === zone
+        ? { weight: 3, opacity: 1, color: '#c30d26', fillOpacity: 0.16 }
+        : { weight: 1, opacity: 0.5, color: '#2a2a2a', fillOpacity: base });
+    });
+    if (zone && map.layers[zone]) map.layers[zone].bringToFront();
+    if (map.marker) map.marker.remove();
+    const icon = L.divIcon({ className: 'bm-pin', html: PIN_SVG, iconSize: [34, 44], iconAnchor: [17, 43], popupAnchor: [0, -40] });
+    const zoneLine = zone
+      ? `${escHtml(zone)}<br>Transport PL : ${escHtml(fmtPrice(state.prices[zone]))}<br>Déplacement tech. : ${escHtml(fmtPrice(state.pricesTech[zone]))}`
+      : 'Hors zone de livraison';
+    map.marker = L.marker([lat, lng], { icon, zIndexOffset: 1000, keyboard: false, title: label })
+      .addTo(map.leaflet)
+      .bindPopup(`<strong>${escHtml(label)}</strong><br>${zoneLine}`);
+    map.leaflet.invalidateSize();
+    map.leaflet.flyTo([lat, lng], 11, { duration: 0.8 });
+    map.marker.openPopup();
+  }
+
   // ── Géocodage via API adresse.data.gouv.fr ─────────────────────────
   let debounceTimer = null;
 
@@ -100,6 +163,7 @@
     if (!zone) {
       searchStatus.className = 'status show warn';
       searchStatus.textContent = `${label} — cette adresse ne se situe dans aucune zone de livraison.`;
+      showOnMap(label, lng, lat, null);
       return;
     }
     const pricePL = state.prices[zone];
@@ -111,6 +175,7 @@
     resultCard.hidden = false;
     searchStatus.textContent = '';
     searchStatus.className = 'status';
+    showOnMap(label, lng, lat, zone);
   }
 
   async function geocodeAndFind(query) {
@@ -250,9 +315,6 @@
     toolTitle.textContent = tool.name;
     toolDesc.textContent = tool.description || '';
 
-    if (tool.config.mapUrl) {
-      mapFrame.src = tool.config.mapUrl;
-    }
 
     state.prices = tool.config.prices || {};
     state.pricesTech = tool.config.pricesTech || {};
@@ -270,5 +332,6 @@
     }
 
     mainSteps.hidden = false;
+    initMap();   // après l'affichage : la carte a besoin de sa vraie taille
   })();
 })();
