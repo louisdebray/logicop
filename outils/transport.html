@@ -16,6 +16,10 @@
   .leaflet-popup-content { font: 0.88rem/1.45 var(--font-body); margin: 12px 16px; }
   .leaflet-popup-content strong { font-family: var(--font-display); text-transform: uppercase; letter-spacing: .06em; }
   .map-legend { margin: 10px 0 0; font-size: 0.82rem; color: var(--text-dim); }
+  .map-price { color: var(--bm-red); font-weight: 800; }
+  #zonesMap .leaflet-interactive:focus, #zonesMap path:focus, #zonesMap .leaflet-marker-icon:focus { outline: none; }
+  .zone-label { display: grid; place-items: center; background: var(--bm-ink); color: #fff;
+    font: 800 0.78rem/1 var(--font-display); border: 2px solid #fff; box-shadow: 0 1px 3px rgba(0,0,0,.4); }
 </style>
 </head>
 <body>
@@ -100,6 +104,6 @@
 <script src="../assets/js/supabase-config.js?v=2"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script src="../assets/js/transport-zones.js?v=2"></script>
-<script src="../assets/js/transport.js?v=3"></script>
+<script src="../assets/js/transport.js?v=6"></script>
 </body>
 </html>

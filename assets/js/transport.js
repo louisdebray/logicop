@@ -87,8 +87,19 @@
 
   // ── Carte interactive (Leaflet) ────────────────────────────────────
   // Zones dessinées à partir des mêmes contours que ceux qui servent à trouver la zone.
-  const map = { leaflet: null, layers: {}, marker: null };
+  const map = { leaflet: null, layers: {}, marker: null, labels: [] };
   const PIN_SVG = '<svg viewBox="0 0 34 44" aria-hidden="true"><path d="M17 1C8.2 1 1 8 1 16.7 1 28.5 17 43 17 43s16-14.5 16-26.3C33 8 25.8 1 17 1z" fill="#c30d26" stroke="#2a2a2a" stroke-width="2"/><circle cx="17" cy="16.5" r="5.5" fill="#fff"/></svg>';
+
+  // « Zone 4-D » -> « Zone D » à l'affichage ; le nom complet reste la clé des tarifs enregistrés.
+  function displayZone(name) {
+    const m = String(name || '').match(/^Zone\s*\d+\s*-\s*([A-Z])$/i);
+    return m ? 'Zone ' + m[1].toUpperCase() : name;
+  }
+  function zoneLetter(name) {
+    const m = String(name || '').match(/-\s*([A-Z])$/i);
+    return m ? m[1].toUpperCase() : '';
+  }
+  function priceHtml(v) { return `<b class="map-price">${escHtml(fmtPrice(v))}</b>`; }
 
   function fmtPrice(v) { return (v !== undefined && v !== '') ? v + ' €' : 'non configuré'; }
   function escHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -117,13 +128,50 @@
         fillColor: '#c30d26', fillOpacity: 0.015 + 0.01 * t,   // zones concentriques : voiles très légers qui se cumulent
       }).addTo(map.leaflet);
       layer.bindTooltip(
-        `<strong>${escHtml(z.name)}</strong><br>Transport PL : ${escHtml(fmtPrice(state.prices[z.name]))}<br>Déplacement tech. : ${escHtml(fmtPrice(state.pricesTech[z.name]))}`,
+        `<strong>${escHtml(displayZone(z.name))}</strong><br>Transport PL : ${priceHtml(state.prices[z.name])}<br>Déplacement tech. : ${priceHtml(state.pricesTech[z.name])}`,
         { sticky: true, className: 'zone-tip' }
       );
       map.layers[z.name] = layer;
     });
+    // Lettre de chaque zone, posée en ligne au milieu de son anneau, au-dessus du centre.
+    const pts = (z) => z.polys.flat();
+    const inner = entries[entries.length - 1];
+    const cLng = (Math.min(...pts(inner).map((p) => p[0])) + Math.max(...pts(inner).map((p) => p[0]))) / 2;
+    const cLat = (Math.min(...pts(inner).map((p) => p[1])) + Math.max(...pts(inner).map((p) => p[1]))) / 2;
+    const radLat = (z) => Math.max(...pts(z).map((p) => p[1])) - cLat;
+    const byInner = entries.slice().reverse();                     // A (centre) -> L (extérieur)
+    byInner.forEach((z, i) => {
+      const letter = zoneLetter(z.name);
+      if (!letter) return;
+      let lat = cLat, lng = cLng;
+      if (i > 0) {
+        const prev = byInner[i - 1];
+        lat = cLat + (radLat(z) + radLat(prev)) / 2;              // en ligne, au-dessus du centre
+      }
+      map.labels.push(L.marker([lat, lng], {
+        interactive: false, keyboard: false,
+        icon: L.divIcon({ className: 'zone-label', html: escHtml(letter), iconSize: [24, 24], iconAnchor: [12, 12] })
+      }).addTo(map.leaflet));
+    });
+    map.leaflet.on('zoomend', layoutLabels);
+
     if (all.length) map.leaflet.fitBounds(all, { padding: [12, 12] });
+    layoutLabels();
   }
+
+  // En dézoomant fort, une lettre qui toucherait une autre est masquée ; elle revient en zoomant.
+  function layoutLabels() {
+    if (!map.leaflet) return;
+    const shown = [];
+    map.labels.forEach((m) => {                                     // A d'abord : elle reste toujours visible
+      const p = map.leaflet.latLngToContainerPoint(m.getLatLng());
+      const show = shown.every((q) => Math.hypot(q.x - p.x, q.y - p.y) >= 26);
+      const node = m.getElement();
+      if (node) node.style.display = show ? '' : 'none';
+      if (show) shown.push(p);
+    });
+  }
+
 
   function showOnMap(label, lng, lat, zone) {
     if (!map.leaflet) return;
@@ -138,7 +186,7 @@
     if (map.marker) map.marker.remove();
     const icon = L.divIcon({ className: 'bm-pin', html: PIN_SVG, iconSize: [34, 44], iconAnchor: [17, 43], popupAnchor: [0, -40] });
     const zoneLine = zone
-      ? `${escHtml(zone)}<br>Transport PL : ${escHtml(fmtPrice(state.prices[zone]))}<br>Déplacement tech. : ${escHtml(fmtPrice(state.pricesTech[zone]))}`
+      ? `${escHtml(displayZone(zone))}<br>Transport PL : ${priceHtml(state.prices[zone])}<br>Déplacement tech. : ${priceHtml(state.pricesTech[zone])}`
       : 'Hors zone de livraison';
     map.marker = L.marker([lat, lng], { icon, zIndexOffset: 1000, keyboard: false, title: label })
       .addTo(map.leaflet)
@@ -169,7 +217,7 @@
     const pricePL = state.prices[zone];
     const priceTech = state.pricesTech[zone];
     resultVille.textContent = label;
-    resultZone.textContent = zone;
+    resultZone.textContent = displayZone(zone);
     el('resultPrixPL').textContent = (pricePL !== undefined && pricePL !== '') ? pricePL + ' €' : 'Non configuré';
     el('resultPrixTech').textContent = (priceTech !== undefined && priceTech !== '') ? priceTech + ' €' : 'Non configuré';
     resultCard.hidden = false;
@@ -257,7 +305,7 @@
     zoneNames.forEach((name) => {
       const tr = document.createElement('tr');
       const tdName = document.createElement('td');
-      tdName.textContent = name;
+      tdName.textContent = displayZone(name);
       tdName.style.fontWeight = '600';
 
       const tdPL = document.createElement('td');
