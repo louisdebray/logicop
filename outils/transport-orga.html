@@ -18,6 +18,10 @@
   @media (max-width: 720px) { .day-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .day-grid > div:empty { display: none; } }
   /* Capacité forcée */
   #tasksTable select.mtype { width: 100%; min-width: 0; }
+  /* Tableau des machines : menus déroulants et heure à la même hauteur que les cases de texte */
+  #tasksTable select { min-height: 34px; height: 34px; padding: 5px 30px 5px 8px; background-position: right 9px center; box-sizing: border-box; }
+  #tasksTable input[type="text"], #tasksTable input[type="time"] { min-height: 34px; height: 34px; box-sizing: border-box; }
+  #tasksTable input[type="time"] { border: 2px solid var(--panel-border); border-radius: 0; background: #fff; padding: 5px 6px; }
   /* Horaire impératif */
   .before-cell { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text-dim); }
   .before-cell input { width: 100%; min-width: 0; padding: 7px 6px; }
