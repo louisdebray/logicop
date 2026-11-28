@@ -1,55 +1,28 @@
-/* Logicop — Organiser un transport (rattaché à l'outil Tarifs Transport).
-   - Paramètres (dépôt, durées, types de machines, camions) stockés dans tools.config.fleet.
-   - Itinéraires via OpenRouteService, appelé à travers la fonction Supabase « ors-proxy »
-     (la clé ORS n'apparaît jamais dans le site).
-   - L'optimisation (ordre des arrêts, retours au dépôt, chargement) est calculée ici. */
+/* Logicop — Organiser un transport (rattaché à l'outil Transport/Déplacement).
+   - Paramètres (Beauce Matériel, durées, camions) : réglés par le gestionnaire dans la page Gestion, stockés dans tools.config.fleet.
+   - Itinéraires via OpenRouteService, appelé à travers la fonction Supabase « ors-proxy » (clé jamais visible).
+   - Optimisation calculée ici : le moins de kilomètres possible, sans passage inutile à Beauce Matériel. */
 
 (function () {
   'use strict';
 
+  const T = window.LogicopTransport;
   const el = (id) => document.getElementById(id);
-  const uid = () => Math.random().toString(36).slice(2, 10);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const EPS = 1e-9;
-
-  const DEFAULT_TYPES = ['Chariot ≤ 3,5 t', 'Chariot 4 à 5 t', 'Chariot > 5 t', 'Nacelle', 'Mini-pelle', 'Transpalette / gerbeur'];
-  const DEFAULT_DURATIONS = { load: 10, unloadDepot: 10, deliver: 20, pickup: 20 };
+  const BM = 'Beauce Matériel';
+  const DEPOT_PASS_PENALTY = 2000;   // un passage à BM en cours de journée « coûte » 2 km : à distance égale, on l'évite
+  const REVISIT_PENALTY = 1e7;       // repasser chez un client déjà vu : seulement si on ne peut pas faire autrement
 
   const state = {
     tool: null,
     toolId: null,
-    canEdit: false,
+    canManage: false,
     fleet: null,
-    day: { truckId: null, start: '07:30', end: '17:30', avoidHighways: false, avoidTolls: false },
+    day: { date: '', truckId: null, start: '07:30', end: '17:30', pause: true, pauseStart: '12:00', pauseEnd: '13:00', avoidHighways: false, avoidTolls: false },
     tasks: [],
     routeMap: null,
+    routeLayer: null,
   };
-
-  // ── Valeurs par défaut ────────────────────────────────────────────────
-  function defaultDepot() {
-    const zones = window.TRANSPORT_ZONES || {};
-    const name = Object.keys(zones).find((n) => /-A$/.test(n)) || Object.keys(zones)[0];
-    if (!name) return { label: 'Dépôt', lng: 1.4, lat: 48.5 };
-    const pts = zones[name].flat();
-    const lngs = pts.map((p) => p[0]), lats = pts.map((p) => p[1]);
-    return {
-      label: 'Dépôt (centre de la zone A, à préciser)',
-      lng: (Math.min(...lngs) + Math.max(...lngs)) / 2,
-      lat: (Math.min(...lats) + Math.max(...lats)) / 2,
-    };
-  }
-
-  function normalizeFleet(f) {
-    f = f || {};
-    return {
-      depot: f.depot && isFinite(f.depot.lat) && isFinite(f.depot.lng) ? f.depot : defaultDepot(),
-      types: Array.isArray(f.types) && f.types.length ? f.types.slice() : DEFAULT_TYPES.slice(),
-      trucks: Array.isArray(f.trucks) && f.trucks.length
-        ? f.trucks.map((t) => ({ id: t.id || uid(), name: t.name || 'Camion', caps: t.caps || {}, avoidHighways: !!t.avoidHighways, avoidTolls: !!t.avoidTolls }))
-        : [{ id: uid(), name: 'Camion 1', caps: { 'Chariot ≤ 3,5 t': 2, 'Chariot 4 à 5 t': 1 }, avoidHighways: false, avoidTolls: false }],
-      durations: Object.assign({}, DEFAULT_DURATIONS, f.durations || {}),
-    };
-  }
 
   // ── Sauvegarde locale de la journée en cours (confort uniquement) ─────
   const dayKey = () => 'logicop_orga_' + state.toolId;
@@ -60,66 +33,8 @@
     try {
       const raw = JSON.parse(localStorage.getItem(dayKey()) || 'null');
       if (raw && raw.day) Object.assign(state.day, raw.day);
-      if (raw && Array.isArray(raw.tasks)) state.tasks = raw.tasks;
+      if (raw && Array.isArray(raw.tasks)) state.tasks = raw.tasks.map((t) => ({ id: t.id || T.uid(), op: t.op === 'pickup' ? 'pickup' : 'deliver', machine: t.machine || '', client: t.client || '', addr: t.addr || null }));
     } catch (e) { /* stockage indisponible */ }
-  }
-
-  // ── Géocodage (Géoplateforme IGN, repli sur l'API adresse) ────────────
-  async function geocode(q) {
-    // Les adresses proches du dépôt passent en premier.
-    const dp = (state.fleet && state.fleet.depot) || defaultDepot();
-    const near = `&lat=${dp.lat.toFixed(4)}&lon=${dp.lng.toFixed(4)}`;
-    const urls = [
-      'https://data.geopf.fr/geocodage/search?limit=6' + near + '&q=' + encodeURIComponent(q),
-      'https://api-adresse.data.gouv.fr/search/?limit=6' + near + '&q=' + encodeURIComponent(q),
-    ];
-    for (const url of urls) {
-      try {
-        const r = await fetch(url);
-        if (!r.ok) continue;
-        const j = await r.json();
-        return (j.features || []).map((f) => ({ label: f.properties.label, lng: f.geometry.coordinates[0], lat: f.geometry.coordinates[1] }));
-      } catch (e) { /* on essaie la source suivante */ }
-    }
-    return [];
-  }
-
-  // Champ adresse avec suggestions. onPick(null) quand le texte est modifié sans choix.
-  function attachAddress(wrap, input, initial, onPick) {
-    input.value = initial ? initial.label : '';
-    wrap.classList.toggle('ok', !!initial);
-    let timer = null, list = null;
-    const close = () => { if (list) { list.remove(); list = null; } };
-    const pick = (r) => { input.value = r.label; wrap.classList.add('ok'); close(); onPick(r); };
-    input.addEventListener('input', () => {
-      wrap.classList.remove('ok');
-      onPick(null);
-      clearTimeout(timer);
-      const q = input.value.trim();
-      if (q.length < 3) { close(); return; }
-      timer = setTimeout(async () => {
-        const res = await geocode(q);
-        if (input.value.trim() !== q) return;
-        close();
-        if (!res.length) return;
-        list = document.createElement('div');
-        list.className = 'addr-list';
-        res.forEach((r) => {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.textContent = r.label;
-          b.addEventListener('mousedown', (e) => e.preventDefault());
-          b.addEventListener('click', () => pick(r));
-          list.appendChild(b);
-        });
-        wrap.appendChild(list);
-      }, 300);
-    });
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && list && list.firstChild) { e.preventDefault(); list.firstChild.click(); }
-      if (e.key === 'Escape') close();
-    });
-    wrap.addEventListener('focusout', (e) => { if (!wrap.contains(e.relatedTarget)) setTimeout(close, 120); });
   }
 
   // ── Formats ───────────────────────────────────────────────────────────
@@ -134,35 +49,40 @@
     return Math.floor(m / 60) + ' h ' + String(m % 60).padStart(2, '0');
   }
   const km = (m) => (m / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 0 }) + ' km';
+  const machineName = (t, i) => (t.machine || '').trim() || 'Machine ' + (i + 1);
 
   function currentTruck() {
     return state.fleet.trucks.find((t) => t.id === state.day.truckId) || state.fleet.trucks[0];
   }
-  // Part du plateau occupée par une machine de ce type (1 = camion plein), ou null si impossible.
-  function share(truck, type) {
-    const n = Number(truck.caps[type]) || 0;
-    return n > 0 ? 1 / n : null;
-  }
-  function machineName(t, i) { return (t.machine || '').trim() || (t.type ? t.type : 'Machine ' + (i + 1)); }
 
   // ── 1. Journée ────────────────────────────────────────────────────────
   function renderDay() {
     const sel = el('truckSelect');
     sel.innerHTML = state.fleet.trucks.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');
-    if (!state.fleet.trucks.some((t) => t.id === state.day.truckId)) state.day.truckId = state.fleet.trucks[0].id;
+    if (!state.fleet.trucks.some((t) => t.id === state.day.truckId)) {
+      const t0 = state.fleet.trucks[0];
+      state.day.truckId = t0.id;
+      state.day.avoidHighways = t0.avoidHighways;
+      state.day.avoidTolls = t0.avoidTolls;
+    }
     sel.value = state.day.truckId;
+    el('dayDate').value = state.day.date;
     el('startTime').value = state.day.start;
     el('endTime').value = state.day.end;
+    el('pauseOn').checked = !!state.day.pause;
+    el('pauseStart').value = state.day.pauseStart;
+    el('pauseEnd').value = state.day.pauseEnd;
+    syncPause();
     el('avoidHighways').checked = !!state.day.avoidHighways;
     el('avoidTolls').checked = !!state.day.avoidTolls;
-    renderCapsHint();
-  }
-  function renderCapsHint() {
-    const t = currentTruck();
-    const parts = state.fleet.types.filter((ty) => Number(t.caps[ty]) > 0).map((ty) => `${t.caps[ty]} × ${esc(ty)}`);
-    el('truckCapsHint').innerHTML = parts.length
-      ? `<b>${esc(t.name)}</b> peut porter : ${parts.join(' <i>ou</i> ')}.`
-      : `<b>${esc(t.name)}</b> n'a encore aucune capacité renseignée : complétez les paramètres en bas de page.`;
+
+    const hint = el('fleetHint');
+    if (!state.fleet.configured) {
+      hint.hidden = false;
+      hint.innerHTML = state.canManage
+        ? `Les camions et l'adresse de ${BM} ne sont pas encore paramétrés : réglez-les dans la page <a href="../pages/gestion.html">Gestion</a> (section « Organisation des transports »).`
+        : `Les camions ne sont pas encore paramétrés : demandez à votre gestionnaire. En attendant, le calcul se fait avec un camion de 2 machines.`;
+    } else hint.hidden = true;
   }
   el('truckSelect').addEventListener('change', (e) => {
     state.day.truckId = e.target.value;
@@ -171,33 +91,44 @@
     state.day.avoidTolls = t.avoidTolls;
     el('avoidHighways').checked = t.avoidHighways;
     el('avoidTolls').checked = t.avoidTolls;
-    renderCapsHint();
     saveDay();
   });
+  el('dayDate').addEventListener('change', (e) => { state.day.date = e.target.value; saveDay(); });
   el('startTime').addEventListener('change', (e) => { state.day.start = e.target.value; saveDay(); });
   el('endTime').addEventListener('change', (e) => { state.day.end = e.target.value; saveDay(); });
+  function syncPause() {
+    el('pauseStart').disabled = el('pauseEnd').disabled = !state.day.pause;
+    document.querySelector('.day-grid').classList.toggle('pause-off', !state.day.pause);
+  }
+  el('pauseOn').addEventListener('change', (e) => { state.day.pause = e.target.checked; syncPause(); saveDay(); });
+  el('pauseStart').addEventListener('change', (e) => { state.day.pauseStart = e.target.value; saveDay(); });
+  el('pauseEnd').addEventListener('change', (e) => { state.day.pauseEnd = e.target.value; saveDay(); });
   el('avoidHighways').addEventListener('change', (e) => { state.day.avoidHighways = e.target.checked; saveDay(); });
   el('avoidTolls').addEventListener('change', (e) => { state.day.avoidTolls = e.target.checked; saveDay(); });
 
   // ── 2. Machines ───────────────────────────────────────────────────────
+  const normClient = (s) => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  function refreshClientList() {
+    const seen = new Map();
+    state.tasks.forEach((t) => { const k = normClient(t.client); if (k && !seen.has(k)) seen.set(k, t.client.trim()); });
+    el('clientsList').innerHTML = [...seen.values()].map((c) => `<option value="${esc(c)}"></option>`).join('');
+  }
   function renderTasks() {
     const body = el('tasksBody');
     body.innerHTML = '';
+    refreshClientList();
     if (!state.tasks.length) {
       body.innerHTML = '<tr><td colspan="5" class="hint" style="padding:16px;">Ajoutez une livraison ou une reprise.</td></tr>';
       return;
     }
     state.tasks.forEach((task, i) => {
       const tr = document.createElement('tr');
-      const typeOpts = ['<option value="">— type —</option>']
-        .concat(state.fleet.types.map((ty) => `<option${ty === task.type ? ' selected' : ''}>${esc(ty)}</option>`));
-      if (task.type && !state.fleet.types.includes(task.type)) typeOpts.push(`<option selected>${esc(task.type)}</option>`);
       tr.innerHTML = `
         <td><select class="op ${task.op === 'pickup' ? 'op-pickup' : 'op-deliver'}" aria-label="Opération">
           <option value="deliver"${task.op === 'deliver' ? ' selected' : ''}>Livraison</option>
           <option value="pickup"${task.op === 'pickup' ? ' selected' : ''}>Reprise</option></select></td>
         <td><input type="text" class="machine" placeholder="ex : FG25 n° 1234" aria-label="Machine" value="${esc(task.machine || '')}"></td>
-        <td><select class="type" aria-label="Type de machine">${typeOpts.join('')}</select></td>
+        <td><input type="text" class="client" list="clientsList" placeholder="ex : Legendre" aria-label="Client" value="${esc(task.client || '')}"></td>
         <td><div class="addr-wrap"><input type="text" class="addr" placeholder="Adresse du client" aria-label="Adresse" autocomplete="off"></div></td>
         <td><button type="button" class="secondary del" title="Supprimer la ligne" aria-label="Supprimer la ligne">✕</button></td>`;
       const opSel = tr.querySelector('.op');
@@ -207,14 +138,34 @@
         saveDay();
       });
       tr.querySelector('.machine').addEventListener('input', (e) => { task.machine = e.target.value; saveDay(); });
-      tr.querySelector('.type').addEventListener('change', (e) => { task.type = e.target.value; saveDay(); });
-      attachAddress(tr.querySelector('.addr-wrap'), tr.querySelector('.addr'), task.addr, (r) => { task.addr = r; saveDay(); });
+      const wrap = tr.querySelector('.addr-wrap'), addrInput = tr.querySelector('.addr');
+      const clientInput = tr.querySelector('.client');
+      const warnEl = document.createElement('div');
+      warnEl.className = 'addr-warn';
+      wrap.parentNode.appendChild(warnEl);
+      const showWarn = () => {
+        warnEl.textContent = task.addr && task.addr.type === 'municipality'
+          ? 'Ville seulement : précisez la rue pour un calcul juste.' : '';
+      };
+      T.attachAddress(wrap, addrInput, task.addr, (r) => { task.addr = r; saveDay(); showWarn(); }, () => state.fleet.depot);
+      showWarn();
+      clientInput.addEventListener('input', () => { task.client = clientInput.value; saveDay(); });
+      clientInput.addEventListener('change', () => {
+        task.client = clientInput.value;
+        refreshClientList();
+        // Client déjà saisi sur une autre ligne : on reprend son adresse (même arrêt).
+        const key = normClient(task.client);
+        if (!key || task.addr) return;
+        const other = state.tasks.find((o) => o !== task && o.addr && normClient(o.client) === key);
+        if (other) { task.addr = other.addr; addrInput.value = other.addr.label; wrap.classList.add('ok'); showWarn(); }
+        saveDay();
+      });
       tr.querySelector('.del').addEventListener('click', () => { state.tasks.splice(i, 1); saveDay(); renderTasks(); });
       body.appendChild(tr);
     });
   }
   function addTask(op) {
-    state.tasks.push({ id: uid(), op, machine: '', type: '', addr: null });
+    state.tasks.push({ id: T.uid(), op, machine: '', client: '', addr: null });
     saveDay();
     renderTasks();
     const inputs = el('tasksBody').querySelectorAll('.machine');
@@ -223,89 +174,26 @@
   el('btnAddDeliver').addEventListener('click', () => addTask('deliver'));
   el('btnAddPickup').addEventListener('click', () => addTask('pickup'));
 
-  // ── 4. Paramètres ─────────────────────────────────────────────────────
-  function renderParams() {
-    const f = state.fleet;
-    const ro = !state.canEdit;
-    el('paramsReadonly').hidden = !ro;
-    ['durLoad', 'durUnloadDepot', 'durDeliver', 'durPickup'].forEach((id) => { el(id).disabled = ro; });
-    el('durLoad').value = f.durations.load;
-    el('durUnloadDepot').value = f.durations.unloadDepot;
-    el('durDeliver').value = f.durations.deliver;
-    el('durPickup').value = f.durations.pickup;
-    el('depotInput').disabled = ro;
-    ['newTypeInput', 'btnAddType', 'btnAddTruck', 'btnSaveParams'].forEach((id) => { el(id).disabled = ro; });
-
-    el('typesList').innerHTML = f.types.map((ty, i) =>
-      `<span class="type-chip">${esc(ty)}${ro ? '' : ` <button type="button" class="secondary" data-del-type="${i}" aria-label="Supprimer ${esc(ty)}">✕</button>`}</span>`).join('');
-    el('typesList').querySelectorAll('[data-del-type]').forEach((b) => b.addEventListener('click', () => {
-      f.types.splice(+b.dataset.delType, 1);
-      renderParams(); renderTasks();
-    }));
-
-    const list = el('trucksList');
-    list.innerHTML = '';
-    f.trucks.forEach((t, ti) => {
-      const card = document.createElement('div');
-      card.className = 'truck-card';
-      card.innerHTML = `
-        <div class="row">
-          <div class="field grow"><label>Nom du camion</label><input type="text" class="t-name" value="${esc(t.name)}"${ro ? ' disabled' : ''}></div>
-          <div class="field"><button type="button" class="danger t-del"${ro || f.trucks.length < 2 ? ' disabled' : ''}>Supprimer</button></div>
-        </div>
-        <div class="opts">
-          <label><input type="checkbox" class="t-hw"${t.avoidHighways ? ' checked' : ''}${ro ? ' disabled' : ''}> Sans autoroute par défaut</label>
-          <label><input type="checkbox" class="t-toll"${t.avoidTolls ? ' checked' : ''}${ro ? ' disabled' : ''}> Sans péage par défaut</label>
-        </div>
-        <table><thead><tr><th>Type de machine</th><th style="width:170px;">Nombre max. si seul type</th></tr></thead>
-        <tbody>${f.types.map((ty) => `<tr><td>${esc(ty)}</td><td class="num-cell"><input type="number" min="0" step="1" data-type="${esc(ty)}" value="${Number(t.caps[ty]) || 0}"${ro ? ' disabled' : ''}></td></tr>`).join('')}</tbody></table>`;
-      card.querySelector('.t-name').addEventListener('input', (e) => { t.name = e.target.value; });
-      card.querySelector('.t-hw').addEventListener('change', (e) => { t.avoidHighways = e.target.checked; });
-      card.querySelector('.t-toll').addEventListener('change', (e) => { t.avoidTolls = e.target.checked; });
-      card.querySelectorAll('input[data-type]').forEach((inp) => inp.addEventListener('input', () => {
-        t.caps[inp.dataset.type] = Math.max(0, Math.floor(Number(inp.value) || 0));
-        renderCapsHint();
-      }));
-      card.querySelector('.t-del').addEventListener('click', () => { f.trucks.splice(ti, 1); renderParams(); renderDay(); });
-      list.appendChild(card);
-    });
-  }
-  el('btnAddType').addEventListener('click', () => {
-    const v = el('newTypeInput').value.trim();
-    if (!v || state.fleet.types.includes(v)) return;
-    state.fleet.types.push(v);
-    el('newTypeInput').value = '';
-    renderParams(); renderTasks();
-  });
-  el('btnAddTruck').addEventListener('click', () => {
-    state.fleet.trucks.push({ id: uid(), name: 'Camion ' + (state.fleet.trucks.length + 1), caps: {}, avoidHighways: false, avoidTolls: false });
-    renderParams(); renderDay();
-  });
-  ['durLoad', 'durUnloadDepot', 'durDeliver', 'durPickup'].forEach((id) => el(id).addEventListener('input', () => {
-    const key = { durLoad: 'load', durUnloadDepot: 'unloadDepot', durDeliver: 'deliver', durPickup: 'pickup' }[id];
-    state.fleet.durations[key] = Math.max(0, Number(el(id).value) || 0);
-  }));
-  el('btnSaveParams').addEventListener('click', async () => {
-    const st = el('paramsStatus');
-    const config = Object.assign({}, state.tool.config, { fleet: state.fleet });
-    const { error } = await supabaseClient.from('tools').update({ config, updated_at: new Date().toISOString() }).eq('id', state.tool.id);
-    st.className = 'status show ' + (error ? 'err' : 'ok');
-    st.textContent = error ? 'Erreur : ' + error.message : 'Paramètres enregistrés.';
-    if (!error) { state.tool.config = config; renderDay(); }
-  });
-
   // ── OpenRouteService via la fonction Supabase ─────────────────────────
   async function ors(service, body) {
     const { data, error } = await supabaseClient.functions.invoke('ors-proxy', { body: { service, profile: 'driving-hgv', body } });
     if (error) {
-      const status = error.context && error.context.status;
-      let msg = '';
+      const ctx = error.context;
+      const status = ctx && ctx.status;
+      let raw = '';
+      try { raw = await ctx.clone().text(); } catch (e) { try { raw = await ctx.text(); } catch (e2) { /* illisible */ } }
+      let detail = raw;
       try {
-        const j = await error.context.json();
-        msg = (j.error && (j.error.message || j.error)) || j.message || '';
-      } catch (e) { /* pas de corps lisible */ }
-      if (!status || status === 404) msg = msg || "Le service d'itinéraires n'est pas encore installé (fonction Supabase « ors-proxy »).";
-      const err = new Error(typeof msg === 'string' && msg ? msg : (error.message || 'Erreur du service d\'itinéraires'));
+        const j = JSON.parse(raw);
+        const e = j.error !== undefined ? j.error : j;
+        detail = typeof e === 'string' ? e : (e.message || j.message || JSON.stringify(e));
+      } catch (e) { /* texte brut */ }
+      let msg;
+      if (!status || status === 404) msg = "Le service d'itinéraires n'est pas encore installé (fonction Supabase « ors-proxy »).";
+      else if (status === 401 && /Non connect/i.test(detail)) msg = 'Session expirée : déconnectez-vous puis reconnectez-vous à Logicop.';
+      else if (status === 401 || status === 403) msg = `Clé OpenRouteService refusée (code ${status}) : vérifiez le secret ORS_API_KEY dans Supabase. Détail : ${detail}`;
+      else msg = `Service d'itinéraires (code ${status}) : ${detail || error.message}`;
+      const err = new Error(msg);
       err.status = status;
       throw err;
     }
@@ -318,7 +206,8 @@
     let usedAvoid = true;
     for (let i = 0; i < points.length - 1; i += 49) {
       const chunk = points.slice(i, i + 50);
-      const base = { coordinates: chunk, instructions: false, radiuses: chunk.map(() => -1) };
+      // instructions: true est nécessaire pour qu'ORS renvoie la durée de chaque étape (segments).
+      const base = { coordinates: chunk, instructions: true, radiuses: chunk.map(() => -1) };
       let res;
       try {
         res = await ors('directions', Object.assign({}, base, { options: Object.assign({ vehicle_type: 'hgv' }, avoid.length ? { avoid_features: avoid } : {}) }));
@@ -327,94 +216,116 @@
         res = await ors('directions', base);
         usedAvoid = false;
       }
-      const feat = res.features[0];
-      feat.properties.segments.forEach((s) => legs.push({ duration: s.duration || 0, distance: s.distance || 0 }));
-      feat.geometry.coordinates.forEach((c) => line.push([c[1], c[0]]));
+      const feat = (res && res.features && res.features[0]) || {};
+      const segs = (feat.properties && feat.properties.segments) || [];
+      if (segs.length !== chunk.length - 1) return null;            // détail absent : on utilisera la matrice
+      segs.forEach((s) => legs.push({ duration: s.duration || 0, distance: s.distance || 0 }));
+      ((feat.geometry && feat.geometry.coordinates) || []).forEach((c) => line.push([c[1], c[0]]));
     }
     return { legs, line, usedAvoid };
   }
 
   // ── Optimisation de la journée (un camion) ────────────────────────────
-  // Règles : on charge au dépôt les livraisons d'un tour ; on livre toutes les machines chargées
-  // avant de faire des reprises (la dernière chargée doit pouvoir sortir en premier) ; on revient
-  // au dépôt décharger les reprises et recharger. Objectif : retour au dépôt le plus tôt possible.
-  function solve(input) {
-    const { n, D, isDel, frac, svc, loadSec, unloadSec } = input;
+  // Les machines sont regroupées en arrêts (même adresse = un seul arrêt, même client = même adresse).
+  // Règles :
+  //  - à Beauce Matériel, on charge autant de livraisons que le camion peut en porter (une livraison
+  //    ajoutée à un tour coûte toujours moins de km qu'un tour de plus) ;
+  //  - on livre toutes les machines chargées avant de faire des reprises (rien ne bloque le déchargement) :
+  //    à un arrêt qui a livraison + reprise, la reprise se fait si plus rien d'autre n'est à livrer ;
+  //  - on ne revient à Beauce Matériel que lorsque c'est nécessaire (camion vide ou plein de reprises) ;
+  //  - un client = un seul passage (sauf s'il a plus de machines que le camion n'en porte).
+  // Objectif : le moins de kilomètres possible, et à égalité le moins de passages à Beauce Matériel.
+  // K > 1 : renvoie aussi les K meilleures tournées (différentes), pour les comparer ensuite sur le vrai trajet.
+  function solve({ n, S, C, isDel, stopOf, cap, K = 1 }) {
     const deadline = performance.now() + 2500;
     const STOP = {};
-    let best = Infinity, bestPath = null, complete = true, nodes = 0;
+    let best = Infinity, complete = true, nodes = 0;
+    const top = [];                                    // [{ cost, path, sig }] triées, au plus K
+    const limit = () => (top.length < K ? Infinity : top[top.length - 1].cost);
 
+    const tasksAt = new Array(S).fill(0);
+    for (let k = 0; k < n; k++) tasksAt[stopOf[k]] |= 1 << k;
     const minIn = [];
-    for (let k = 0; k < n; k++) {
+    for (let s = 0; s < S; s++) {
       let m = Infinity;
-      for (let j = 0; j <= n; j++) if (j !== k + 1) m = Math.min(m, D[j][k + 1]);
-      minIn[k] = (isFinite(m) ? m : 0) + svc[k];
+      for (let j = 0; j <= S; j++) if (j !== s + 1) m = Math.min(m, C[j][s + 1]);
+      minIn[s] = isFinite(m) ? m : 0;
     }
-    // Minimum de temps restant (estimation qui ne surestime jamais) pour élaguer la recherche.
-    const bound = (Dm, Pm, Bm) => {
-      let s = 0;
-      for (let k = 0; k < n; k++) {
-        const b = 1 << k;
-        if (Dm & b) s += minIn[k] + loadSec;
-        else if (Pm & b) s += minIn[k] + unloadSec;
-        else if (Bm & b) s += minIn[k];
-      }
-      return s;
-    };
     const bitsOf = (mask) => { const r = []; for (let k = 0; k < n; k++) if (mask & (1 << k)) r.push(k); return r; };
+    const stopsOf = (mask) => { const r = []; for (let s = 0; s < S; s++) if (mask & tasksAt[s]) r.push(s); return r; };
+    const bound = (mask) => { let b = 0; for (let s = 0; s < S; s++) if (mask & tasksAt[s]) b += minIn[s]; return b; };
     const path = [];
 
-    function atDepot(t, Dm, Pm, Q) {
-      t += Q.length * unloadSec;
+    function atDepot(cost, Dm, Pm, Q, first, V) {
       if (!Dm && !Pm) {
-        if (t < best) { best = t; bestPath = path.concat([{ depot: true, unload: Q, load: [], end: true }]); }
-        return;
-      }
-      // Combinaisons de livraisons qui tiennent sur le plateau (les plus remplies d'abord).
-      const dels = bitsOf(Dm), subsets = [];
-      (function rec(i, cur, load) {
-        if (i === dels.length) { subsets.push(cur.slice()); return; }
-        const k = dels[i];
-        if (load + frac[k] <= 1 + EPS) { cur.push(k); rec(i + 1, cur, load + frac[k]); cur.pop(); }
-        rec(i + 1, cur, load);
-      })(0, [], 0);
-      subsets.sort((a, b) => b.length - a.length);
-      for (const S of subsets) {
-        if (!S.length && !Pm) continue;
-        let Bm = 0;
-        S.forEach((k) => { Bm |= 1 << k; });
-        path.push({ depot: true, unload: Q, load: S });
-        roam(t + S.length * loadSec, 0, Dm & ~Bm, Pm, Bm, []);
-        path.pop();
-      }
-    }
-
-    function roam(t, pos, Dm, Pm, Bm, Q) {
-      if ((++nodes & 1023) === 0 && performance.now() > deadline) { complete = false; throw STOP; }
-      if (t + bound(Dm, Pm, Bm) >= best) return;
-      if (Bm) {
-        const next = bitsOf(Bm).sort((a, b) => D[pos][a + 1] - D[pos][b + 1]);
-        for (const k of next) {
-          path.push({ stop: k });
-          roam(t + D[pos][k + 1] + svc[k], k + 1, Dm, Pm, Bm & ~(1 << k), Q);
-          path.pop();
+        if (cost < limit()) {
+          const full = path.concat([{ depot: true, unload: Q, load: [], end: true }]);
+          const sig = full.map((x) => (x.depot ? 'BM' : x.stop)).join('>');
+          const same = top.findIndex((x) => x.sig === sig);      // même trajet : on garde le moins cher
+          if (same >= 0) { if (top[same].cost <= cost) return; top.splice(same, 1); }
+          top.push({ cost, path: full, sig });
+          top.sort((x, y) => x.cost - y.cost);
+          if (top.length > K) top.pop();
+          best = top[0].cost;
         }
         return;
       }
-      const load = Q.reduce((s, k) => s + frac[k], 0);
-      const next = bitsOf(Pm).filter((k) => load + frac[k] <= 1 + EPS).sort((a, b) => D[pos][a + 1] - D[pos][b + 1]);
-      for (const k of next) {
-        path.push({ stop: k });
-        roam(t + D[pos][k + 1] + svc[k], k + 1, Dm, Pm & ~(1 << k), 0, Q.concat([k]));
+      if (!first) cost += DEPOT_PASS_PENALTY;
+      const dels = bitsOf(Dm);
+      const size = Math.min(cap, dels.length);
+      const subsets = [];
+      (function rec(i, cur) {
+        if (cur.length === size) { subsets.push(cur.slice()); return; }
+        if (dels.length - i < size - cur.length) return;
+        cur.push(dels[i]); rec(i + 1, cur); cur.pop();
+        rec(i + 1, cur);
+      })(0, []);
+      for (const sub of subsets) {
+        let Bm = 0;
+        sub.forEach((k) => { Bm |= 1 << k; });
+        path.push({ depot: true, unload: Q, load: sub, first });
+        roam(cost, 0, Dm & ~Bm, Pm, Bm, [], V);
         path.pop();
       }
-      if (pos !== 0) atDepot(t + D[pos][0], Dm, Pm, Q);
+    }
+
+    // Reprises possibles à l'arrêt s (dans la limite de la place restante).
+    function pickAt(s, Pm, Q) {
+      const room = cap - Q.length;
+      return room > 0 ? bitsOf(Pm & tasksAt[s]).slice(0, room) : [];
+    }
+
+    function visit(cost, pos, s, Dm, Pm, Bm, Q, V) {
+      const del = Bm & tasksAt[s];
+      const Bm2 = Bm & ~del;
+      const picked = Bm2 ? [] : pickAt(s, Pm, Q);
+      let Pm2 = Pm;
+      picked.forEach((k) => { Pm2 &= ~(1 << k); });
+      path.push({ stop: s, delivered: bitsOf(del), picked });
+      const extra = (V & (1 << s)) ? REVISIT_PENALTY : 0;
+      roam(cost + C[pos][s + 1] + extra, s + 1, Dm, Pm2, Bm2, Q.concat(picked), V | (1 << s));
+      path.pop();
+    }
+
+    function roam(cost, pos, Dm, Pm, Bm, Q, V) {
+      if ((++nodes & 1023) === 0 && performance.now() > deadline) { complete = false; throw STOP; }
+      if (cost + bound(Dm | Pm | Bm) >= limit()) return;
+      if (Bm) {
+        stopsOf(Bm).sort((a, b) => C[pos][a + 1] - C[pos][b + 1]).forEach((s) => visit(cost, pos, s, Dm, Pm, Bm, Q, V));
+        return;
+      }
+      if (Q.length < cap) {
+        stopsOf(Pm).filter((s) => s + 1 !== pos).sort((a, b) => C[pos][a + 1] - C[pos][b + 1]).forEach((s) => visit(cost, pos, s, Dm, Pm, 0, Q, V));
+      }
+      // Retour à BM : seulement si le camion est plein de reprises, s'il reste des livraisons à charger,
+      // ou si tout est fini (pas de retour « pour rien » avec de la place et des reprises en attente).
+      if (pos !== 0 && (Q.length >= cap || Dm || !Pm)) atDepot(cost + C[pos][0], Dm, Pm, Q, false, V);
     }
 
     let allD = 0, allP = 0;
     for (let k = 0; k < n; k++) { if (isDel[k]) allD |= 1 << k; else allP |= 1 << k; }
-    try { atDepot(0, allD, allP, []); } catch (e) { if (e !== STOP) throw e; }
-    return { path: bestPath, complete };
+    try { atDepot(0, allD, allP, [], true, 0); } catch (e) { if (e !== STOP) throw e; }
+    return { path: top.length ? top[0].path : null, top, complete };
   }
 
   // ── Lancer le calcul ──────────────────────────────────────────────────
@@ -427,64 +338,105 @@
     const tasks = state.tasks;
     if (!tasks.length) { setPlanStatus('warn', 'Ajoutez au moins une livraison ou une reprise.'); return; }
     const problems = [];
-    tasks.forEach((t, i) => {
-      const name = machineName(t, i);
-      if (!t.type) problems.push(`ligne ${i + 1} : choisissez le type de machine`);
-      else if (!share(truck, t.type)) problems.push(`ligne ${i + 1} : ${truck.name} ne peut pas transporter « ${t.type} » (${name})`);
-      if (!t.addr) problems.push(`ligne ${i + 1} : choisissez l'adresse dans la liste proposée`);
-    });
+    tasks.forEach((t, i) => { if (!t.addr) problems.push(`ligne ${i + 1} (${machineName(t, i)}) : choisissez l'adresse dans la liste proposée`); });
     if (problems.length) { setPlanStatus('err', 'À corriger : ' + problems.join(' ; ') + '.'); return; }
-    if (tasks.length > 24) { setPlanStatus('err', 'Maximum 24 machines par journée.'); return; }
+    if (tasks.length > 30) { setPlanStatus('err', 'Maximum 30 machines par journée.'); return; }
+
+    // Regroupement en arrêts : même client à la même adresse = un seul arrêt.
+    // Deux clients différents restent deux arrêts, même s'ils ont la même adresse (ex. : centre-ville).
+    const stops = [], stopOf = [];
+    tasks.forEach((t, i) => {
+      const key = normClient(t.client) + '|' + t.addr.lat.toFixed(5) + ',' + t.addr.lng.toFixed(5);
+      let s = stops.findIndex((x) => x.key === key);
+      if (s < 0) { s = stops.length; stops.push({ key, addr: t.addr, clients: [] }); }
+      const c = (t.client || '').trim();
+      if (c && !stops[s].clients.some((x) => normClient(x) === normClient(c))) stops[s].clients.push(c);
+      stopOf[i] = s;
+    });
+    if (stops.length > 24) { setPlanStatus('err', 'Maximum 24 adresses différentes par journée.'); return; }
 
     const avoid = [];
     if (state.day.avoidHighways) avoid.push('highways');
     if (state.day.avoidTolls) avoid.push('tollways');
     const depot = state.fleet.depot;
-    const locs = [[depot.lng, depot.lat]].concat(tasks.map((t) => [t.addr.lng, t.addr.lat]));
-    const d = state.fleet.durations;
+    const locs = [[depot.lng, depot.lat]].concat(stops.map((s) => [s.addr.lng, s.addr.lat]));
 
     btn.disabled = true;
     try {
-      setPlanStatus('warn', 'Calcul des temps de trajet entre les adresses…');
+      setPlanStatus('warn', 'Calcul des distances entre les adresses…');
       let matrix = null, matrixAvoid = !avoid.length;
       if (avoid.length) {
         try {
-          matrix = await ors('matrix', { locations: locs, metrics: ['duration'], options: { avoid_features: avoid } });
+          matrix = await ors('matrix', { locations: locs, metrics: ['duration', 'distance'], options: { avoid_features: avoid } });
           matrixAvoid = true;
         } catch (e) {
           if (!e.status || e.status === 401 || e.status === 403 || e.status === 404) throw e;
         }
       }
-      if (!matrix) matrix = await ors('matrix', { locations: locs, metrics: ['duration'] });
-      const D = matrix.durations;
+      if (!matrix) matrix = await ors('matrix', { locations: locs, metrics: ['duration', 'distance'] });
+      const Dur = matrix.durations || [], Dist = matrix.distances || [];
       const unreachable = [];
-      for (let k = 1; k < locs.length; k++) if (D[0][k] == null || D[k][0] == null) unreachable.push(machineName(tasks[k - 1], k - 1) + ' (' + tasks[k - 1].addr.label + ')');
+      for (let s = 1; s < locs.length; s++) {
+        if (Dist[0][s] == null || Dist[s][0] == null) unreachable.push(stopName(stops[s - 1]));
+      }
       if (unreachable.length) throw new Error('Adresse introuvable sur le réseau routier : ' + unreachable.join(', ') + '.');
-      for (let i = 0; i < D.length; i++) for (let j = 0; j < D.length; j++) if (D[i][j] == null) D[i][j] = 1e7;
+      const C = Dist.map((row) => row.map((v) => (v == null ? 1e9 : v)));
 
-      setPlanStatus('warn', 'Recherche de la meilleure organisation…');
+      setPlanStatus('warn', 'Recherche de la tournée la plus courte…');
       await new Promise((r) => setTimeout(r, 30));
-      const sol = solve({
-        n: tasks.length,
-        D,
-        isDel: tasks.map((t) => t.op === 'deliver'),
-        frac: tasks.map((t) => share(truck, t.type)),
-        svc: tasks.map((t) => (t.op === 'deliver' ? d.deliver : d.pickup) * 60),
-        loadSec: d.load * 60,
-        unloadSec: d.unloadDepot * 60,
-      });
-      if (!sol.path) throw new Error("Aucune organisation possible avec ce camion. Vérifiez ses capacités dans les paramètres.");
+      // Si l'option sans autoroute / sans péage n'a pas pu servir au choix de l'ordre, on garde les
+      // 5 meilleures tournées et on compare leur vrai trajet (avec l'option) pour retenir la plus courte.
+      const compare = avoid.length && !matrixAvoid;
+      const sol = solve({ n: tasks.length, S: stops.length, C, isDel: tasks.map((t) => t.op === 'deliver'), stopOf, cap: truck.max, K: compare ? 5 : 1 });
+      if (!sol.path) throw new Error('Aucune organisation possible avec ce camion.');
 
-      setPlanStatus('warn', "Calcul de l'itinéraire détaillé…");
-      const seq = sol.path.map((a) => (a.depot ? 0 : a.stop + 1));
-      const pts = [], legOf = [];
-      seq.forEach((loc, i) => {
-        if (i === 0 || loc !== seq[i - 1]) { pts.push(locs[loc]); legOf[i] = pts.length - 2; } else legOf[i] = -1;
-      });
-      const route = pts.length > 1 ? await routeAlong(pts, avoid) : { legs: [], line: [], usedAvoid: true };
+      const buildPts = (path) => {
+        const seq = path.map((a) => (a.depot ? 0 : a.stop + 1));
+        const pts = [], ptIdx = [], legOf = [];
+        seq.forEach((loc, i) => {
+          // Deux arrêts au même endroit (ex. : deux clients à la même adresse) : pas de trajet entre eux.
+          const same = i > 0 && locs[loc][0] === locs[seq[i - 1]][0] && locs[loc][1] === locs[seq[i - 1]][1];
+          if (!same) { pts.push(locs[loc]); ptIdx.push(loc); legOf[i] = pts.length - 2; } else legOf[i] = -1;
+        });
+        return { pts, ptIdx, legOf };
+      };
+      // Part « pénalités » du coût (passages à BM, client revu), à ajouter aux vrais km pour comparer.
+      const penalty = (cand) => {
+        let m = 0, prev = 0;
+        cand.path.forEach((a, i) => { const loc = a.depot ? 0 : a.stop + 1; if (i > 0) m += C[prev][loc]; prev = loc; });
+        return cand.cost - m;
+      };
+
+      let chosenPath = sol.path, built = buildPts(sol.path), route = null, compared = 0;
+      if (compare && sol.top.length > 1) {
+        setPlanStatus('warn', `Comparaison de ${sol.top.length} tournées possibles sur le vrai trajet…`);
+        let bestReal = Infinity;
+        for (const cand of sol.top) {
+          const b = buildPts(cand.path);
+          const rt = b.pts.length > 1 ? await routeAlong(b.pts, avoid) : { legs: [], line: [], usedAvoid: true };
+          if (!rt) continue;
+          compared += 1;
+          const real = rt.legs.reduce((s, l) => s + l.distance, 0) + penalty(cand);
+          if (real < bestReal) { bestReal = real; chosenPath = cand.path; built = b; route = rt; }
+        }
+      } else {
+        setPlanStatus('warn', "Calcul de l'itinéraire détaillé…");
+        route = built.pts.length > 1 ? await routeAlong(built.pts, avoid) : { legs: [], line: [], usedAvoid: true };
+        if (compare) compared = 1;
+      }
+      const { pts, ptIdx, legOf } = built;
+      if (!route) {
+        // Repli : temps et distances de la matrice, tracé en lignes droites.
+        route = {
+          legs: ptIdx.slice(1).map((loc, i) => ({ duration: (Dur[ptIdx[i]] || [])[loc] || 0, distance: (Dist[ptIdx[i]] || [])[loc] || 0 })),
+          line: pts.map((c) => [c[1], c[0]]),
+          usedAvoid: matrixAvoid,
+          approx: true,
+        };
+      }
 
       planStatus.className = 'status';
-      renderResult({ truck, tasks, path: sol.path, legOf, route, complete: sol.complete, matrixAvoid, avoid });
+      renderResult({ truck, tasks, stops, path: chosenPath, legOf, route, complete: sol.complete, matrixAvoid: matrixAvoid || compared > 0, avoid });
     } catch (e) {
       console.error(e);
       setPlanStatus('err', 'Erreur : ' + (e.message || e));
@@ -492,70 +444,162 @@
       btn.disabled = false;
     }
   });
+  function stopName(s) { return s.clients.length ? s.clients.join(' / ') : s.addr.label; }
+
+  // ── Schéma du camion ──────────────────────────────────────────────────
+  // slotsContent[i] = machine sur l'emplacement i (0 = avant, contre la cabine) ou null.
+  //   { name, sub, kind: 'del' (à livrer) | 'pick' (reprise), rank (ordre de chargement, facultatif) }
+  function truckSvg(slotsContent, slots) {
+    const n = Math.max(slots, slotsContent.length);
+    const SW = 118, X0 = 30, W = n * SW, CAB = 80, H = 150;
+    const total = X0 + W + CAB + 8;
+    const parts = [];
+    parts.push(`<polygon points="4,112 ${X0},94 ${X0},102 10,116" style="fill:var(--bm-gray)"/>`);
+    parts.push(`<rect x="${X0}" y="94" width="${W}" height="10" style="fill:var(--bm-ink)"/>`);
+    const cx = X0 + W + 4;
+    parts.push(`<path d="M${cx} 104 V44 H${cx + 48} L${cx + CAB - 4} 70 V104 Z" style="fill:var(--bm-ink)"/>`);
+    parts.push(`<path d="M${cx + 28} 50 H${cx + 46} L${cx + CAB - 12} 70 H${cx + 28} Z" style="fill:#cfe3ee"/>`);
+    [X0 + 36, X0 + 90, cx + 46].forEach((wx) => parts.push(`<circle cx="${wx}" cy="112" r="12" style="fill:#222;stroke:#fff;stroke-width:3"/>`));
+    for (let i = 0; i < n; i++) {
+      const x = X0 + (n - 1 - i) * SW + 5, w = SW - 10;
+      const m = slotsContent[i];
+      if (m) {
+        const fill = m.kind === 'pick' ? 'var(--ok)' : 'var(--bm-red)';
+        parts.push(`<rect x="${x}" y="22" width="${w}" height="68" style="fill:${fill}"/>`);
+        if (m.rank) parts.push(`<text x="${x + 7}" y="38" style="fill:#fff;font:800 13px var(--font-body)">${m.rank}${m.rank === 1 ? 'er' : 'e'} chargé</text>`);
+        const label = m.name.length > 13 ? m.name.slice(0, 12) + '…' : m.name;
+        parts.push(`<text x="${x + 7}" y="${m.rank ? 60 : 52}" style="fill:#fff;font:700 16px var(--font-body)">${esc(label)}</text>`);
+        parts.push(`<text x="${x + 7}" y="${m.rank ? 80 : 74}" style="fill:#fff;font:600 13px var(--font-body)">${esc(m.sub)}</text>`);
+      } else {
+        parts.push(`<rect x="${x}" y="22" width="${w}" height="68" style="fill:none;stroke:var(--line-strong);stroke-width:2;stroke-dasharray:6 5"/>`);
+        parts.push(`<text x="${x + w / 2}" y="61" text-anchor="middle" style="fill:var(--text-dim);font:600 14px var(--font-body)">vide</text>`);
+      }
+    }
+    parts.push(`<text x="${X0}" y="${H - 4}" style="fill:var(--text-dim);font:700 12px var(--font-display);letter-spacing:.06em">◄ RAMPE</text>`);
+    parts.push(`<text x="${cx + CAB - 6}" y="${H - 4}" text-anchor="end" style="fill:var(--text-dim);font:700 12px var(--font-display);letter-spacing:.06em">CABINE ►</text>`);
+    return `<svg viewBox="0 0 ${total} ${H}" role="img" aria-label="Chargement du camion">${parts.join('')}</svg>`;
+  }
+  const PAUSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true"><path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 11h2a2 2 0 0 1 0 4h-2"/><path d="M8 3v3M12 3v3"/></svg>';
+  const TRUCK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true"><path d="M2 6h12v10H2z"/><path d="M14 9h4l3 3.5V16h-7"/><circle cx="6" cy="17.5" r="1.8"/><circle cx="17" cy="17.5" r="1.8"/></svg>';
 
   // ── 3. Résultat ───────────────────────────────────────────────────────
   function renderResult(r) {
     const d = state.fleet.durations;
     const startMin = toMin(state.day.start), endMin = toMin(state.day.end);
     const names = r.tasks.map(machineName);
-    const items = [];
-    const markers = [];
-    let t = 0, driveTotal = 0, distTotal = 0, stopNum = 0;
+    const cap = r.truck.max;
+    // Numéro de passage de chaque arrêt, et arrêt où chaque machine est livrée
+    const visitNo = [], deliveredAt = {};
+    let cnt = 0;
+    r.path.forEach((a, i) => { if (!a.depot) { visitNo[i] = ++cnt; a.delivered.forEach((k) => { deliveredAt[k] = cnt; }); } });
+
+    const items = [], markers = [];
+    let t = 0, driveTotal = 0, distTotal = 0;
+    let onboard = [];                                   // contenu du plateau, de l'avant (cabine) vers l'arrière
+    const list = (ks) => ks.map((k) => esc(names[k])).join(', ');
+    const placeName = (a) => (a.depot ? BM : stopName(r.stops[a.stop]));
+    const slotsNow = (ranks) => onboard.map((m) => ({
+      name: names[m.k],
+      sub: m.kind === 'pick' ? 'reprise' : '→ arrêt n° ' + deliveredAt[m.k],
+      kind: m.kind,
+      rank: ranks ? ranks.get(m.k) : 0,
+    }));
+    const row = (cls, text, truck) =>
+      `<li class="${cls}"><div class="step-row"><div class="step-text">${text}</div><div class="step-truck">${truck}</div></div></li>`;
+
+    // Pause midi : prise à la fin d'une étape, dès que l'heure de début de pause est atteinte
+    // (ou un peu avant si le trajet suivant ferait passer toute la plage de pause sur la route).
+    const pStart = (toMin(state.day.pauseStart) - startMin) * 60;
+    const pLen = (toMin(state.day.pauseEnd) - toMin(state.day.pauseStart)) * 60;
+    let paused = !state.day.pause || pLen <= 0;
+    function maybePause(nextDur, where) {
+      if (paused) return;
+      if (t >= pStart || (t >= pStart - 1800 && t + nextDur > pStart + pLen)) {
+        const from = t;
+        t += pLen;
+        paused = true;
+        items.push(`<li class="pause"><span class="leg-ico">${PAUSE_ICON}</span><span><b>Pause midi</b> · ${clock(startMin, from)} → ${clock(startMin, t)}
+          <span class="hint">(${esc(where)})</span></span></li>`);
+      }
+    }
 
     r.path.forEach((a, i) => {
-      let driveHtml = '';
+      if (i > 0) {
+        const leg0 = r.legOf[i] >= 0 ? (r.route.legs[r.legOf[i]] || { duration: 0 }) : { duration: 0 };
+        maybePause(leg0.duration, 'à ' + placeName(r.path[i - 1]));
+      }
+      // Trajet jusqu'à cette étape
       if (i > 0 && r.legOf[i] >= 0) {
         const leg = r.route.legs[r.legOf[i]] || { duration: 0, distance: 0 };
+        const dep = t;
         t += leg.duration; driveTotal += leg.duration; distTotal += leg.distance;
-        driveHtml = `<p class="drive">Trajet ${dur(leg.duration)} · ${km(leg.distance)}</p>`;
+        items.push(`<li class="leg"><span class="leg-ico">${TRUCK_ICON}</span><span><b>Route vers ${esc(placeName(a))}</b>
+          · ${km(leg.distance)} · ${dur(leg.duration)} <span class="hint">(${clock(startMin, dep)} → ${clock(startMin, t)})</span></span></li>`);
       }
       if (a.depot) {
         const parts = [];
-        if (a.unload.length) parts.push(`<div class="what">Décharger les reprises : ${a.unload.map((k) => esc(names[k])).join(', ')}</div>`);
+        if (a.unload.length) parts.push(`<div class="what">Décharger les reprises : ${list(a.unload)}</div>`);
+        onboard = onboard.filter((m) => m.kind !== 'pick');
+        let ranks = null;
         if (a.load.length) {
-          // Ordre de chargement : la machine livrée en dernier est chargée en premier (au fond).
-          const order = r.path.slice(i + 1).filter((x) => !x.depot && a.load.includes(x.stop)).map((x) => x.stop).reverse();
-          parts.push(`<div class="what">Charger dans cet ordre (la première chargée va au fond, elle sera livrée en dernier) :
-            <ol>${order.map((k) => `<li>${esc(names[k])} <span class="hint">(${esc(r.tasks[k].type)})</span></li>`).join('')}</ol></div>`);
+          // Ordre de chargement : la machine livrée en dernier est chargée en premier (contre la cabine).
+          const next = [];
+          for (let j = i + 1; j < r.path.length && !r.path[j].depot; j++) next.push(...r.path[j].delivered);
+          const order = next.filter((k) => a.load.includes(k)).reverse();
+          parts.push(`<div class="what">Charger dans cet ordre :<ol>${order.map((k) => `<li>${esc(names[k])}</li>`).join('')}</ol></div>`);
+          onboard = order.map((k) => ({ k, kind: 'del' }));
+          ranks = new Map(order.map((k, j) => [k, j + 1]));
         }
         const arrive = t;
         t += a.unload.length * d.unloadDepot * 60 + a.load.length * d.load * 60;
-        const title = i === 0 ? 'Départ du dépôt' : (a.end ? 'Retour au dépôt' : 'Passage au dépôt');
+        const title = i === 0 ? `Départ de ${BM}` : (a.end ? `Retour à ${BM}` : `Passage à ${BM}`);
         const time = i === 0 ? `${clock(startMin, arrive)} → départ ${clock(startMin, t)}`
           : clock(startMin, arrive) + (a.end ? (t > arrive ? ` → terminé ${clock(startMin, t)}` : '') : ` → départ ${clock(startMin, t)}`);
-        items.push(`<li class="depot">${driveHtml}<div class="t">${time}</div><div class="where">${title}</div>${parts.join('')}</li>`);
-        if (i === 0) markers.push({ lat: state.fleet.depot.lat, lng: state.fleet.depot.lng, label: 'D', cls: 'depot', html: `<strong>Dépôt</strong><br>${esc(state.fleet.depot.label)}` });
+        items.push(row('depot', `<div class="t">${time}</div><div class="where">${title}</div>${parts.join('')}`, truckSvg(slotsNow(ranks), cap)));
+        if (i === 0) markers.push({ lat: state.fleet.depot.lat, lng: state.fleet.depot.lng, label: 'BM', cls: 'depot', html: `<strong>${BM}</strong><br>${esc(state.fleet.depot.label)}` });
       } else {
-        const k = a.stop, task = r.tasks[k], del = task.op === 'deliver';
-        stopNum += 1;
+        const stop = r.stops[a.stop], no = visitNo[i];
         const arrive = t;
-        t += (del ? d.deliver : d.pickup) * 60;
-        items.push(`<li class="${del ? 'deliver' : 'pickup'}">${driveHtml}<div class="t">${clock(startMin, arrive)} <span class="hint">→ ${clock(startMin, t)}</span></div>
-          <div class="where">${stopNum}. ${del ? '<span class="op-deliver">Livrer</span>' : '<span class="op-pickup">Récupérer</span>'} ${esc(names[k])} <span class="hint">(${esc(task.type)})</span></div>
-          <div class="what">${esc(task.addr.label)}</div></li>`);
-        markers.push({ lat: task.addr.lat, lng: task.addr.lng, label: String(stopNum), cls: del ? '' : 'pickup',
-          html: `<strong>${stopNum}. ${del ? 'Livrer' : 'Récupérer'}</strong><br>${esc(names[k])}<br>${esc(task.addr.label)}<br>Arrivée ${clock(startMin, arrive)}` });
+        t += a.delivered.length * d.deliver * 60 + a.picked.length * d.pickup * 60;
+        onboard = onboard.filter((m) => !a.delivered.includes(m.k)).concat(a.picked.map((k) => ({ k, kind: 'pick' })));
+        const lines = [];
+        if (a.delivered.length) lines.push(`<div class="what"><span class="op-deliver">Livrer</span> : ${list(a.delivered)}</div>`);
+        if (a.picked.length) lines.push(`<div class="what"><span class="op-pickup">Récupérer</span> : ${list(a.picked)}</div>`);
+        const text = `<div class="t">${clock(startMin, arrive)} <span class="hint">→ ${clock(startMin, t)}</span></div>
+          <div class="where">${no}. ${esc(stopName(stop))}</div>${lines.join('')}
+          ${stop.clients.length ? `<div class="what hint">${esc(stop.addr.label)}</div>` : ''}`;
+        items.push(row(a.delivered.length ? 'deliver' : 'pickup', text, truckSvg(slotsNow(null), cap)));
+        markers.push({ lat: stop.addr.lat, lng: stop.addr.lng, label: String(no), cls: a.delivered.length ? '' : 'pickup',
+          html: `<strong>${no}. ${esc(stopName(stop))}</strong><br>${esc(stop.addr.label)}`
+            + (a.delivered.length ? `<br>Livrer : ${list(a.delivered)}` : '') + (a.picked.length ? `<br>Récupérer : ${list(a.picked)}` : '')
+            + `<br>Arrivée ${clock(startMin, arrive)}` });
       }
     });
 
-    const trips = r.path.filter((a) => a.depot && !a.end).length;
+    const passes = r.path.filter((a, i) => a.depot && i > 0 && !a.end).length;   // hors départ et retour final
     el('resultSummary').innerHTML = `
-      <div><small>Fin de la journée</small><b>${clock(startMin, t)}</b></div>
-      <div><small>Conduite</small><b>${dur(driveTotal)}</b></div>
       <div><small>Distance</small><b>${km(distTotal)}</b></div>
-      <div><small>Tours depuis le dépôt</small><b>${trips}</b></div>`;
+      <div><small>Conduite</small><b>${dur(driveTotal)}</b></div>
+      <div><small>Fin de la journée</small><b>${clock(startMin, t)}</b></div>
+      <div><small>Arrêts clients</small><b>${cnt}</b></div>
+      <div><small>Passages à ${BM}</small><b>${passes}</b></div>`;
 
     const warns = [];
     const over = startMin + t / 60 - endMin;
-    if (over > 0) warns.push(`La journée dépasse l'heure de fin de ${dur(over * 60)} : retirez une machine ou prévoyez un deuxième camion.`);
-    if (!r.matrixAvoid && r.avoid.length) warns.push("L'ordre des arrêts a été calculé sans tenir compte des options d'évitement (non prises en charge pour ce calcul) ; les horaires affichés, eux, en tiennent compte.");
+    if (over > 0) warns.push(`La journée dépasse l'heure de fin de ${dur(over * 60)}.`);
+    if (!r.matrixAvoid && r.avoid.length) warns.push("L'itinéraire détaillé n'a pas pu être calculé : la tournée a été choisie sans tenir compte des options sans autoroute / sans péage.");
     if (!r.route.usedAvoid && r.avoid.length) warns.push("Les options sans autoroute / sans péage n'ont pas pu être appliquées à l'itinéraire : vérifiez le trajet.");
-    if (!r.complete) warns.push("Beaucoup de machines : l'organisation proposée est très bonne mais n'est pas garantie comme la meilleure possible.");
+    if (r.route.approx) warns.push('Itinéraire détaillé indisponible : horaires estimés et tracé simplifié (lignes droites) sur la carte.');
+    if (!r.complete) warns.push("Beaucoup de machines : la tournée proposée est très bonne mais n'est pas garantie comme la plus courte possible.");
     const w = el('resultWarn');
     w.className = warns.length ? 'status show warn' : 'status';
     w.innerHTML = warns.map(esc).join('<br>');
 
     el('timeline').innerHTML = items.join('');
+    // Sous-titre de l'impression : camion, date du jour et horaires
+    const dt = state.day.date ? new Date(state.day.date + 'T12:00:00') : new Date();
+    const dayLabel = dt.toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    el('printSub').textContent = `${dayLabel.charAt(0).toUpperCase() + dayLabel.slice(1)} · ${clock(startMin, 0)} → ${clock(startMin, t)} · ${km(distTotal)}`;
     el('resultStep').hidden = false;
     drawRoute(r.route.line, markers);
     el('resultStep').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -593,6 +637,7 @@
       }).bindPopup(m.html).addTo(state.routeLayer);
       bounds.push([m.lat, m.lng]);
     });
+    state.lastBounds = bounds.length ? bounds : null;
     if (bounds.length) {
       state.routeMap.fitBounds(bounds, { padding: [30, 30] });
       setTimeout(() => { state.routeMap.invalidateSize(); state.routeMap.fitBounds(bounds, { padding: [30, 30] }); }, 250);
@@ -600,6 +645,15 @@
   }
 
   el('btnPrint').addEventListener('click', () => window.print());
+  // Impression : la carte change de taille, on la recadre sur la tournée avant et après.
+  function refitMap() {
+    if (!state.routeMap || !state.lastBounds) return;
+    state.routeMap.invalidateSize();
+    state.routeMap.fitBounds(state.lastBounds, { padding: [20, 20], animate: false });
+  }
+  window.addEventListener('beforeprint', refitMap);
+  window.addEventListener('afterprint', refitMap);
+  if (window.matchMedia) window.matchMedia('print').addEventListener('change', refitMap);
 
   // ── Init ──────────────────────────────────────────────────────────────
   (async function init() {
@@ -607,7 +661,7 @@
     if (!session) return;
     renderNavAccount('navAccount', '../pages/');
     const profile = await loadCurrentProfile();
-    state.canEdit = !!(profile && (profile.is_admin || profile.is_gestionnaire));
+    state.canManage = !!(profile && profile.is_gestionnaire);
 
     state.toolId = new URLSearchParams(location.search).get('tool');
     if (!state.toolId) { el('notFoundStep').hidden = false; return; }
@@ -616,22 +670,14 @@
     state.tool = tool;
     tool.config = tool.config || {};
     el('backLink').href = 'transport.html?tool=' + encodeURIComponent(tool.id);
-    el('backLink').textContent = tool.name || 'Tarifs transport';
+    el('backLink').textContent = tool.name || 'Transport/Déplacement';
 
-    state.fleet = normalizeFleet(tool.config.fleet);
+    state.fleet = T.normalizeFleet(tool.config.fleet);
     loadDay();
-    if (!state.day.truckId) {
-      const t0 = state.fleet.trucks[0];
-      state.day.truckId = t0.id;
-      state.day.avoidHighways = t0.avoidHighways;
-      state.day.avoidTolls = t0.avoidTolls;
-    }
-    attachAddress(el('depotWrap'), el('depotInput'), state.fleet.depot, (r) => { if (r) state.fleet.depot = r; });
-    if (!tool.config.fleet && state.canEdit) el('paramsDetails').open = true;
-
+    const todayIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    if (!state.day.date || state.day.date < todayIso) state.day.date = todayIso;
     renderDay();
     renderTasks();
-    renderParams();
     el('mainSteps').hidden = false;
   })();
 })();

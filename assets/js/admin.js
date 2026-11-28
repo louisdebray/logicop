@@ -284,20 +284,14 @@
     const isPrompts = appType === 'bibliotheque_prompts';
     const isEp =(tool.config || {}).sourceType === 'ep';
     const isByd = (tool.config || {}).sourceType === 'byd';
-      let editLink;
-      if (isDocuments) {
-        editLink = document.createElement('a');
-        editLink.className = 'btn secondary';
-        editLink.style.textDecoration = 'none';
-        editLink.href = `../outils/documents.html?tool=${tool.id}`;
-        editLink.textContent = 'Configurer';
-      } else if (isQrcode || isCapaciteResiduelle || isCoefficient || isEtiquettes || isRapport || isCatalogue || isPrompts) {
-        editLink = document.createElement('button');
-        editLink.className = 'secondary';
-        editLink.textContent = 'Renommer';
-        editLink.addEventListener('click', async () => {
+      // Bouton « Renommer » : nom + description de l'outil, disponible pour tous les outils.
+      function renameButton(tool) {
+        const b = document.createElement('button');
+        b.className = 'secondary';
+        b.textContent = 'Renommer';
+        b.addEventListener('click', async () => {
           const name = prompt('Nom de l\'outil :', tool.name);
-          if (name === null) return;
+          if (name === null || !name.trim()) return;
           const description = prompt('Description (visible par le client) :', tool.description || '');
           if (description === null) return;
           const { error } = await supabaseClient.from('tools')
@@ -306,6 +300,17 @@
           if (error) { alert(error.message); return; }
           await loadTools();
         });
+        return b;
+      }
+      let editLink;
+      if (isDocuments) {
+        editLink = document.createElement('a');
+        editLink.className = 'btn secondary';
+        editLink.style.textDecoration = 'none';
+        editLink.href = `../outils/documents.html?tool=${tool.id}`;
+        editLink.textContent = 'Configurer';
+      } else if (isQrcode || isCapaciteResiduelle || isCoefficient || isEtiquettes || isRapport || isCatalogue || isPrompts) {
+        editLink = renameButton(tool);
       } else if (isTransport) {
         editLink = document.createElement('a');
         editLink.className = 'btn secondary';
@@ -329,7 +334,8 @@
         if (error) { alert(error.message); return; }
         await loadTools();
       });
-      actions.append(editLink, delBtn);
+      if (editLink.textContent === 'Renommer') actions.append(editLink, delBtn);
+      else actions.append(renameButton(tool), editLink, delBtn);
 
       header.append(titleBox, actions);
       card.appendChild(header);
@@ -394,7 +400,7 @@
   });
 
   btnNewTransport.addEventListener('click', async () => {
-    const name = prompt('Nom de l\'outil :', 'Prix de transport');
+    const name = prompt('Nom de l\'outil :', 'Transport/Déplacement');
     if (name === null || !name.trim()) return;
     const description = prompt('Description (visible par le client) :',
       'Consultez le tarif de livraison par ville ou code postal.');

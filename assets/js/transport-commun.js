@@ -1,0 +1,113 @@
+/* Logicop — éléments communs à « Organiser un transport » (outil) et à ses paramètres (page admin).
+   - Paramètres stockés dans tools.config.fleet de l'outil Transport :
+     { depot: {label,lng,lat}, durations: {load,unloadDepot,deliver,pickup}, trucks: [{id,name,max,avoidHighways,avoidTolls}] }
+   - Recherche d'adresse (Géoplateforme IGN, repli sur l'API adresse) avec liste de suggestions. */
+
+(function () {
+  'use strict';
+
+  const DEFAULT_DURATIONS = { load: 10, unloadDepot: 10, deliver: 20, pickup: 20 };
+  const uid = () => Math.random().toString(36).slice(2, 10);
+
+  // Point de départ provisoire tant que l'adresse de Beauce Matériel n'est pas renseignée : centre de la zone A.
+  function defaultDepot() {
+    const zones = window.TRANSPORT_ZONES || {};
+    const name = Object.keys(zones).find((n) => /-A$/.test(n)) || Object.keys(zones)[0];
+    if (!name) return { label: 'Beauce Matériel (adresse à renseigner)', lng: 1.4, lat: 48.5 };
+    const pts = zones[name].flat();
+    const lngs = pts.map((p) => p[0]), lats = pts.map((p) => p[1]);
+    return {
+      label: 'Beauce Matériel (adresse à renseigner)',
+      lng: (Math.min(...lngs) + Math.max(...lngs)) / 2,
+      lat: (Math.min(...lats) + Math.max(...lats)) / 2,
+    };
+  }
+
+  function normalizeFleet(f) {
+    f = f || {};
+    const trucks = Array.isArray(f.trucks) && f.trucks.length
+      ? f.trucks.map((t) => {
+          // Ancien format (capacité par type) : on garde le plus grand nombre.
+          const fromCaps = t.caps ? Math.max(0, ...Object.values(t.caps).map((v) => Number(v) || 0)) : 0;
+          return {
+            id: t.id || uid(),
+            name: t.name || 'Camion',
+            max: Math.max(1, Math.floor(Number(t.max) || fromCaps || 2)),
+            avoidHighways: !!t.avoidHighways,
+            avoidTolls: !!t.avoidTolls,
+          };
+        })
+      : [{ id: uid(), name: 'Camion 1', max: 2, avoidHighways: false, avoidTolls: false }];
+    return {
+      configured: !!(f.trucks && f.trucks.length),
+      depot: f.depot && isFinite(f.depot.lat) && isFinite(f.depot.lng) ? f.depot : defaultDepot(),
+      durations: Object.assign({}, DEFAULT_DURATIONS, f.durations || {}),
+      trucks,
+    };
+  }
+  // Version enregistrée (sans les champs calculés).
+  function fleetToSave(f) {
+    return {
+      depot: f.depot,
+      durations: f.durations,
+      trucks: f.trucks.map((t) => ({ id: t.id, name: t.name, max: t.max, avoidHighways: t.avoidHighways, avoidTolls: t.avoidTolls })),
+    };
+  }
+
+  async function geocode(q, near) {
+    const nearQs = near && isFinite(near.lat) ? `&lat=${near.lat.toFixed(4)}&lon=${near.lng.toFixed(4)}` : '';
+    const urls = [
+      'https://data.geopf.fr/geocodage/search?limit=6' + nearQs + '&q=' + encodeURIComponent(q),
+      'https://api-adresse.data.gouv.fr/search/?limit=6' + nearQs + '&q=' + encodeURIComponent(q),
+    ];
+    for (const url of urls) {
+      try {
+        const r = await fetch(url);
+        if (!r.ok) continue;
+        const j = await r.json();
+        return (j.features || []).map((ft) => ({ label: ft.properties.label, type: ft.properties.type || '', lng: ft.geometry.coordinates[0], lat: ft.geometry.coordinates[1] }));
+      } catch (e) { /* source suivante */ }
+    }
+    return [];
+  }
+
+  // Champ adresse avec suggestions. onPick(null) quand le texte est modifié sans choisir.
+  function attachAddress(wrap, input, initial, onPick, getNear) {
+    input.value = initial ? initial.label : '';
+    wrap.classList.toggle('ok', !!initial);
+    let timer = null, list = null;
+    const close = () => { if (list) { list.remove(); list = null; } };
+    const pick = (r) => { input.value = r.label; wrap.classList.add('ok'); close(); onPick(r); };
+    input.addEventListener('input', () => {
+      wrap.classList.remove('ok');
+      onPick(null);
+      clearTimeout(timer);
+      const q = input.value.trim();
+      if (q.length < 3) { close(); return; }
+      timer = setTimeout(async () => {
+        const res = await geocode(q, getNear ? getNear() : null);
+        if (input.value.trim() !== q) return;
+        close();
+        if (!res.length) return;
+        list = document.createElement('div');
+        list.className = 'addr-list';
+        res.forEach((r) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = r.label;
+          b.addEventListener('mousedown', (e) => e.preventDefault());
+          b.addEventListener('click', () => pick(r));
+          list.appendChild(b);
+        });
+        wrap.appendChild(list);
+      }, 300);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && list && list.firstChild) { e.preventDefault(); list.firstChild.click(); }
+      if (e.key === 'Escape') close();
+    });
+    wrap.addEventListener('focusout', (e) => { if (!wrap.contains(e.relatedTarget)) setTimeout(close, 120); });
+  }
+
+  window.LogicopTransport = { normalizeFleet, fleetToSave, defaultDepot, geocode, attachAddress, uid };
+})();

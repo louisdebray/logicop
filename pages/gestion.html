@@ -6,6 +6,17 @@
 <title>Gestion — Logicop</title>
 <link rel="icon" type="image/png" href="../assets/img/favicon.png">
 <link rel="stylesheet" href="../assets/css/style.css?v=2">
+<style>
+  /* Adresse avec suggestions (Organisation des transports) */
+  .addr-wrap { position: relative; }
+  .addr-wrap input { width: 100%; }
+  .addr-wrap.ok input { border-color: var(--ok); }
+  .addr-list { position: absolute; z-index: 50; top: 100%; left: 0; right: 0; background: #fff; border: 2px solid var(--bm-ink);
+    box-shadow: 4px 4px 0 var(--bm-red); max-height: 240px; overflow: auto; }
+  .addr-list button { display: block; width: 100%; text-align: left; background: #fff; color: var(--text); border: 0; border-bottom: 1px solid var(--panel-border);
+    padding: 8px 10px; font: 0.86rem/1.3 var(--font-body); text-transform: none; letter-spacing: 0; box-shadow: none; }
+  .addr-list button:hover, .addr-list button:focus-visible { background: var(--accent-soft); color: var(--text); }
+</style>
 </head>
 <body>
 <a class="skip-link" href="#main">Aller au contenu</a>
@@ -21,7 +32,7 @@
 <main id="main">
   <div class="hero">
     <h1>Gestion</h1>
-    <p>Gérez les accès de votre équipe aux outils et mettez à jour les tarifs transport.</p>
+    <p>Gérez les accès de votre équipe aux outils et mettez à jour les tarifs et l'organisation des transports.</p>
   </div>
 
   <!-- Affectation outils → utilisateurs -->
@@ -77,12 +88,56 @@
     <div class="status" id="coeffStatus"></div>
   </div>
 
+  <!-- ── ORGANISATION DES TRANSPORTS (outil Transport/Déplacement) ────────────── -->
+  <div class="step" id="fleetStep" hidden>
+    <h2><span class="num">4</span> Organisation des transports</h2>
+    <p class="hint">Paramètres utilisés par le bouton « Organiser un transport » de l'outil Transport/Déplacement.</p>
+    <div id="fleetForm" hidden>
+      <div class="row" id="fleetToolRow" hidden>
+        <div class="field grow">
+          <label for="fleetTool">Outil transport</label>
+          <select id="fleetTool"></select>
+        </div>
+      </div>
+
+      <div class="section-title">Beauce Matériel (départ et retour des camions)</div>
+      <div class="row">
+        <div class="field grow">
+          <label for="fleetDepotInput">Adresse de Beauce Matériel</label>
+          <div class="addr-wrap" id="fleetDepotWrap"><input type="text" id="fleetDepotInput" autocomplete="off" placeholder="Tapez l'adresse puis choisissez-la dans la liste"></div>
+        </div>
+      </div>
+
+      <div class="section-title">Durées (minutes)</div>
+      <div class="row">
+        <div class="field"><label for="fleetDurLoad">Charger 1 machine à BM</label><input type="number" id="fleetDurLoad" min="0" step="1"></div>
+        <div class="field"><label for="fleetDurUnloadDepot">Décharger 1 reprise à BM</label><input type="number" id="fleetDurUnloadDepot" min="0" step="1"></div>
+        <div class="field"><label for="fleetDurDeliver">Livraison chez le client</label><input type="number" id="fleetDurDeliver" min="0" step="1"></div>
+        <div class="field"><label for="fleetDurPickup">Reprise chez le client</label><input type="number" id="fleetDurPickup" min="0" step="1"></div>
+      </div>
+
+      <div class="section-title">Camions</div>
+      <table>
+        <thead><tr><th>Nom du camion</th><th style="width:150px;">Machines max.</th><th style="width:120px; text-align:center;">Sans autoroute</th><th style="width:110px; text-align:center;">Sans péage</th><th style="width:110px;"></th></tr></thead>
+        <tbody id="fleetTrucksBody"></tbody>
+      </table>
+      <div class="row" style="margin-top:12px;">
+        <button class="secondary" id="btnFleetAddTruck" type="button">+ Ajouter un camion</button>
+        <span style="flex:1"></span>
+        <button id="btnFleetSave" type="button">Enregistrer</button>
+      </div>
+      <div class="status" id="fleetStatus"></div>
+    </div>
+  </div>
+
   <footer class="site-footer"><span>Logicop</span><span>Beauce Matériel</span></footer>
 </main>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
 <script src="../assets/js/supabase-config.js?v=2"></script>
 <script src="../assets/js/transport-zones.js?v=2"></script>
-<script src="../assets/js/gestion.js?v=2"></script>
+<script src="../assets/js/gestion.js?v=3"></script>
+<script src="../assets/js/transport-commun.js?v=2"></script>
+<script src="../assets/js/gestion-transport.js?v=1"></script>
 </body>
 </html>

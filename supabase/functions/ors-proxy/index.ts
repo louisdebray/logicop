@@ -3,7 +3,8 @@
 // à Logicop peuvent appeler ce relais, et uniquement pour les services listés ci-dessous.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 
-const ORS = 'https://api.openrouteservice.org';
+// api.openrouteservice.org a été fermée le 24/11/2026 : OpenRouteService est désormais servi par api.heigit.org.
+const ORS = 'https://api.heigit.org/openrouteservice';
 const PROFILES = ['driving-hgv', 'driving-car'];
 const PATHS: Record<string, (p: string) => string> = {
   matrix: (p) => `/v2/matrix/${p}`,

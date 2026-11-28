@@ -335,7 +335,9 @@
   }
 
   btnSaveConfig.addEventListener('click', async () => {
-    const config = { ...state.tool.config, prices: state.prices, pricesTech: state.pricesTech };
+    // Relecture de la config actuelle : ne pas effacer l'organisation des transports enregistrée entre-temps.
+    const { data: fresh } = await supabaseClient.from('tools').select('config').eq('id', state.tool.id).single();
+    const config = { ...((fresh && fresh.config) || state.tool.config), prices: state.prices, pricesTech: state.pricesTech };
     const { error } = await supabaseClient.from('tools')
       .update({ config, updated_at: new Date().toISOString() })
       .eq('id', state.tool.id);

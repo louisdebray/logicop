@@ -192,7 +192,10 @@
         if (input.dataset.type === 'pl') prices[zone] = val;
         else pricesTech[zone] = val;
       });
-      const config = { ...currentTransportTool.config, prices, pricesTech };
+      // Relecture de la config actuelle : ne pas effacer l'organisation des transports enregistrée entre-temps.
+      const { data: fresh, error: e1 } = await supabaseClient.from('tools').select('config').eq('id', currentTransportTool.id).single();
+      if (e1) throw e1;
+      const config = { ...(fresh.config || currentTransportTool.config), prices, pricesTech };
       const { error } = await supabaseClient.from('tools')
         .update({ config, updated_at: new Date().toISOString() })
         .eq('id', currentTransportTool.id);
