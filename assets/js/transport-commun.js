@@ -1,12 +1,21 @@
 /* Logicop — éléments communs à « Organiser un transport » (outil) et à ses paramètres (page admin).
    - Paramètres stockés dans tools.config.fleet de l'outil Transport :
-     { depot: {label,lng,lat}, durations: {load,unloadDepot,deliver,pickup}, trucks: [{id,name,max,avoidHighways,avoidTolls}] }
+     { depot: {label,lng,lat}, durations: {load,unloadDepot,deliver,pickup},
+       types: [{id,name,scale}]            — scale = places occupées sur 10 (ex. 3 = 3/10 d'un camion standard)
+       trucks: [{id,name,places,avoidHighways,avoidTolls}] } — places = 10 pour un camion standard
    - Recherche d'adresse (Géoplateforme IGN, repli sur l'API adresse) avec liste de suggestions. */
 
 (function () {
   'use strict';
 
   const DEFAULT_DURATIONS = { load: 10, unloadDepot: 10, deliver: 20, pickup: 20 };
+  // Échelle d'un type : places sur 10, décimales acceptées (virgule ou point), ex. « 3,33 » = un tiers.
+  function parseScale(v) {
+    const n = Number(String(v == null ? '' : v).replace(',', '.').trim());
+    if (!isFinite(n) || n <= 0) return 0;
+    return Math.min(10, Math.max(0.1, Math.round(n * 100) / 100));
+  }
+  const fmtScale = (n) => String(Math.round(n * 100) / 100).replace('.', ',');
   const uid = () => Math.random().toString(36).slice(2, 10);
 
   // Point de départ provisoire tant que l'adresse de Beauce Matériel n'est pas renseignée : centre de la zone A.
@@ -27,21 +36,25 @@
     f = f || {};
     const trucks = Array.isArray(f.trucks) && f.trucks.length
       ? f.trucks.map((t) => {
-          // Ancien format (capacité par type) : on garde le plus grand nombre.
-          const fromCaps = t.caps ? Math.max(0, ...Object.values(t.caps).map((v) => Number(v) || 0)) : 0;
           return {
             id: t.id || uid(),
             name: t.name || 'Camion',
-            max: Math.max(1, Math.floor(Number(t.max) || fromCaps || 2)),
+            places: Math.max(1, Math.floor(Number(t.places) || 10)),
             avoidHighways: !!t.avoidHighways,
             avoidTolls: !!t.avoidTolls,
           };
         })
-      : [{ id: uid(), name: 'Camion 1', max: 2, avoidHighways: false, avoidTolls: false }];
+      : [{ id: uid(), name: 'Camion 1', places: 10, avoidHighways: false, avoidTolls: false }];
+    // Types de machines (l'ancien format, une simple liste de noms, est ignoré).
+    const types = Array.isArray(f.types)
+      ? f.types.filter((x) => x && typeof x === 'object' && x.name)
+          .map((x) => ({ id: x.id || uid(), name: String(x.name), scale: parseScale(x.scale) || 5 }))
+      : [];
     return {
       configured: !!(f.trucks && f.trucks.length),
       depot: f.depot && isFinite(f.depot.lat) && isFinite(f.depot.lng) ? f.depot : defaultDepot(),
       durations: Object.assign({}, DEFAULT_DURATIONS, f.durations || {}),
+      types,
       trucks,
     };
   }
@@ -50,7 +63,8 @@
     return {
       depot: f.depot,
       durations: f.durations,
-      trucks: f.trucks.map((t) => ({ id: t.id, name: t.name, max: t.max, avoidHighways: t.avoidHighways, avoidTolls: t.avoidTolls })),
+      types: f.types.map((x) => ({ id: x.id, name: x.name, scale: x.scale })),
+      trucks: f.trucks.map((t) => ({ id: t.id, name: t.name, places: t.places, avoidHighways: t.avoidHighways, avoidTolls: t.avoidTolls })),
     };
   }
 
@@ -135,5 +149,5 @@
     });
   }
 
-  window.LogicopTransport = { normalizeFleet, fleetToSave, defaultDepot, geocode, attachAddress, uid };
+  window.LogicopTransport = { normalizeFleet, fleetToSave, defaultDepot, geocode, attachAddress, uid, parseScale, fmtScale };
 })();

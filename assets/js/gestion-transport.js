@@ -24,18 +24,45 @@
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td><input type="text" class="t-name" value="${esc(t.name)}" aria-label="Nom du camion"></td>
-        <td class="num-cell"><input type="number" class="t-max" min="1" step="1" value="${t.max}" aria-label="Nombre maximum de machines"></td>
+        <td class="num-cell"><input type="number" class="t-max" min="1" step="1" value="${t.places}" aria-label="Nombre de places du camion"></td>
         <td style="text-align:center;"><input type="checkbox" class="t-hw"${t.avoidHighways ? ' checked' : ''} aria-label="Sans autoroute par défaut"></td>
         <td style="text-align:center;"><input type="checkbox" class="t-toll"${t.avoidTolls ? ' checked' : ''} aria-label="Sans péage par défaut"></td>
         <td><button type="button" class="danger t-del"${state.fleet.trucks.length < 2 ? ' disabled' : ''}>Supprimer</button></td>`;
       tr.querySelector('.t-name').addEventListener('input', (e) => { t.name = e.target.value; });
-      tr.querySelector('.t-max').addEventListener('input', (e) => { t.max = Math.max(1, Math.floor(Number(e.target.value) || 1)); });
+      tr.querySelector('.t-max').addEventListener('input', (e) => { t.places = Math.max(1, Math.floor(Number(e.target.value) || 10)); });
       tr.querySelector('.t-hw').addEventListener('change', (e) => { t.avoidHighways = e.target.checked; });
       tr.querySelector('.t-toll').addEventListener('change', (e) => { t.avoidTolls = e.target.checked; });
       tr.querySelector('.t-del').addEventListener('click', () => { state.fleet.trucks.splice(i, 1); renderTrucks(); });
       body.appendChild(tr);
     });
   }
+
+  function renderTypes() {
+    const body = el('fleetTypesBody');
+    body.innerHTML = '';
+    el('fleetTypesEmpty').hidden = state.fleet.types.length > 0;
+    state.fleet.types.forEach((ty, i) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td><input type="text" class="ty-name" value="${esc(ty.name)}" placeholder="ex : Chariot 2,5 t" aria-label="Nom du type"></td>
+        <td><div class="scale-cell"><input type="text" inputmode="decimal" class="ty-scale" value="${T.fmtScale(ty.scale)}" aria-label="Échelle : places sur 10"><span>/ 10</span></div></td>
+        <td><button type="button" class="danger ty-del">Supprimer</button></td>`;
+      tr.querySelector('.ty-name').addEventListener('input', (e) => { ty.name = e.target.value; });
+      tr.querySelector('.ty-scale').addEventListener('change', (e) => {
+        const v = T.parseScale(e.target.value);
+        if (v) ty.scale = v;
+        e.target.value = T.fmtScale(ty.scale);          // valeur invalide : on remet la précédente
+      });
+      tr.querySelector('.ty-del').addEventListener('click', () => { state.fleet.types.splice(i, 1); renderTypes(); });
+      body.appendChild(tr);
+    });
+  }
+  el('btnFleetAddType').addEventListener('click', () => {
+    state.fleet.types.push({ id: T.uid(), name: '', scale: 5 });
+    renderTypes();
+    const inputs = el('fleetTypesBody').querySelectorAll('.ty-name');
+    if (inputs.length) inputs[inputs.length - 1].focus();
+  });
 
   function loadTool(toolId) {
     const tool = state.tools.find((t) => t.id === toolId);
@@ -51,6 +78,7 @@
     input.value = known ? state.fleet.depot.label : '';
     el('fleetDepotWrap').classList.toggle('ok', !!known);
     Object.entries(DUR_FIELDS).forEach(([id, key]) => { el(id).value = state.fleet.durations[key]; });
+    renderTypes();
     renderTrucks();
     el('fleetStatus').className = 'status';
   }
@@ -60,7 +88,7 @@
   }));
   el('fleetTool').addEventListener('change', (e) => loadTool(e.target.value));
   el('btnFleetAddTruck').addEventListener('click', () => {
-    state.fleet.trucks.push({ id: T.uid(), name: 'Camion ' + (state.fleet.trucks.length + 1), max: 2, avoidHighways: false, avoidTolls: false });
+    state.fleet.trucks.push({ id: T.uid(), name: 'Camion ' + (state.fleet.trucks.length + 1), places: 10, avoidHighways: false, avoidTolls: false });
     renderTrucks();
   });
 
@@ -70,6 +98,9 @@
       return;
     }
     if (state.fleet.trucks.some((t) => !t.name.trim())) { setStatus('warn', 'Donnez un nom à chaque camion.'); return; }
+    state.fleet.types = state.fleet.types.filter((x) => x.name.trim());     // lignes de type laissées vides : ignorées
+    state.fleet.types.forEach((x) => { x.name = x.name.trim(); });
+    renderTypes();
     const btn = el('btnFleetSave');
     btn.disabled = true;
     // On relit la config actuelle pour ne pas écraser les tarifs modifiés entre-temps.
