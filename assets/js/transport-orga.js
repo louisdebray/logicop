@@ -340,7 +340,7 @@
       const late = Math.max(0, arrive - dl[s]);
       const delivered = bitsOf(del);
       const t2 = arrive + delivered.length * svc.deliver + picked.length * svc.pickup;
-      path.push({ stop: s, delivered, picked });
+      path.push({ stop: s, delivered, picked, late });
       const extra = ((V & (1 << s)) ? REVISIT_PENALTY : 0) + late * LATE_PENALTY;
       roam(cost + C[pos][s + 1] + extra, t2, p1, s + 1, Dm, Pm2, Bm2, Q.concat(picked), V | (1 << s));
       path.pop();
@@ -430,17 +430,36 @@
       // Si l'option sans autoroute / sans péage n'a pas pu servir au choix de l'ordre, on garde les
       // 5 meilleures tournées et on compare leur vrai trajet (avec l'option) pour retenir la plus courte.
       const compare = avoid.length && !matrixAvoid;
-      const startMin = toMin(state.day.start);
       const d = state.fleet.durations;
       const pLen = (toMin(state.day.pauseEnd) - toMin(state.day.pauseStart)) * 60;
       const Tm = Dur.map((row) => row.map((v) => (v == null ? 1e7 : v)));
-      const sol = solve({
+      const runSolve = (startMin) => solve({
         n: tasks.length, S: stops.length, C, T: Tm, isDel: tasks.map((t) => t.op === 'deliver'), stopOf, cap: dayCap(), K: compare ? 5 : 1,
         svc: { deliver: d.deliver * 60, pickup: d.pickup * 60, load: d.load * 60, unload: d.unloadDepot * 60 },
         pause: state.day.pause && pLen > 0 ? { start: (toMin(state.day.pauseStart) - startMin) * 60, len: pLen } : null,
         dl: stops.map((s) => (s.before ? (toMin(s.before) - startMin) * 60 : Infinity)),
       });
+      const maxLate = (path) => path.reduce((m, a) => Math.max(m, a.late || 0), 0);
+      // Horaire impératif raté : on avance le début de journée (jamais avant 7h00) et on recalcule.
+      const EARLIEST = 7 * 60;
+      const wantedStart = toMin(state.day.start);
+      let startMin = wantedStart;
+      let sol = runSolve(startMin);
       if (!sol.path) throw new Error('Aucune organisation possible avec ce camion.');
+      for (let i = 0; i < 4 && maxLate(sol.path) > 0 && startMin > EARLIEST; i++) {
+        startMin = Math.max(EARLIEST, startMin - Math.ceil(maxLate(sol.path) / 300) * 5);   // par pas de 5 min
+        setPlanStatus('warn', `Horaire impératif : essai avec un début de journée à ${clock(startMin, 0)}…`);
+        await new Promise((r) => setTimeout(r, 20));
+        sol = runSolve(startMin);
+      }
+      // Début avancé : on essaie aussi plus tôt (par 10 min, jusqu'à 7h00) et on garde la tournée la plus
+      // courte qui tient les horaires ; à kilomètres égaux, le début le plus tardif.
+      if (startMin < wantedStart && maxLate(sol.path) === 0) {
+        for (let s2 = startMin - 10; s2 >= EARLIEST; s2 -= 10) {
+          const alt = runSolve(s2);
+          if (alt.path && maxLate(alt.path) === 0 && alt.top[0].cost < sol.top[0].cost - 1) { sol = alt; startMin = s2; }
+        }
+      }
 
       const buildPts = (path) => {
         const seq = path.map((a) => (a.depot ? 0 : a.stop + 1));
@@ -488,7 +507,7 @@
       }
 
       planStatus.className = 'status';
-      renderResult({ truck, cap: dayCap(), tasks, stops, path: chosenPath, legOf, route, complete: sol.complete, matrixAvoid: matrixAvoid || compared > 0, avoid });
+      renderResult({ truck, cap: dayCap(), startMin, wantedStart, tasks, stops, path: chosenPath, legOf, route, complete: sol.complete, matrixAvoid: matrixAvoid || compared > 0, avoid });
     } catch (e) {
       console.error(e);
       setPlanStatus('err', 'Erreur : ' + (e.message || e));
@@ -537,7 +556,7 @@
   // ── 3. Résultat ───────────────────────────────────────────────────────
   function renderResult(r) {
     const d = state.fleet.durations;
-    const startMin = toMin(state.day.start), endMin = toMin(state.day.end);
+    const startMin = r.startMin, endMin = toMin(state.day.end);
     const names = r.tasks.map(machineName);
     const cap = r.cap;
     const lateList = [];
@@ -648,7 +667,10 @@
     const warns = [];
     const over = startMin + t / 60 - endMin;
     if (over > 0) warns.push(`La journée dépasse l'heure de fin de ${dur(over * 60)}.`);
-    if (lateList.length) warns.push('Horaire impératif impossible à tenir : ' + lateList.join(' ; ') + '.');
+    if (startMin < r.wantedStart) {
+      warns.push(`Début de journée avancé à ${clock(startMin, 0)} (au lieu de ${clock(r.wantedStart, 0)}) pour respecter les horaires impératifs.`);
+    }
+    if (lateList.length) warns.push('Horaire impératif impossible à tenir' + (startMin <= 7 * 60 ? ', même en commençant à 07h00' : '') + ' : ' + lateList.join(' ; ') + '.');
     if (!r.matrixAvoid && r.avoid.length) warns.push("L'itinéraire détaillé n'a pas pu être calculé : la tournée a été choisie sans tenir compte des options sans autoroute / sans péage.");
     if (!r.route.usedAvoid && r.avoid.length) warns.push("Les options sans autoroute / sans péage n'ont pas pu être appliquées à l'itinéraire : vérifiez le trajet.");
     if (r.route.approx) warns.push('Itinéraire détaillé indisponible : horaires estimés et tracé simplifié (lignes droites) sur la carte.');
